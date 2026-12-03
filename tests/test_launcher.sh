@@ -16,6 +16,8 @@ cat > "$T/stubs/ssh" <<'STUB'
 #!/bin/bash
 printf '%s\n' ssh "$@" -- >> "$T/calls"
 case "${*: -1}" in *is-active*) exit "${UPDATE_RUNNING:-1}";; esac
+# The launcher's clock check: GUEST_CLOCK is what the VM answers ("now" = the desktop's time).
+case "$*" in *" date +%s") [ "${GUEST_CLOCK-}" != now ] || GUEST_CLOCK=$(date +%s); printf '%s\n' "${GUEST_CLOCK-}";; esac
 STUB
 
 # launcher_for EXE [NAME] [WM] [VM-NAME]: runs make_launcher with a stubbed VM that reports
@@ -154,3 +156,26 @@ desktop_isolated() {
 export -f desktop_isolated
 check "the desktop tools the checks can reach are the recording stubs, and no session bus or display is set" desktop_isolated
 
+
+# A stale guest clock (the VM was paused, or restored from a saved state): the launcher waits
+# for the guest to correct it, then warns and starts the browser anyway. What the VM answers to
+# the clock check is hostile input and is only ever read as a number.
+clock_run() {   # clock_run ANSWER: runs the launcher with a VM that answers ANSWER; stderr in $T/err
+  launcher_for /usr/bin/firefox; rm -f "$T/calls" "$T/desktop-calls"
+  GUEST_CLOCK=$1 VMB_CLOCK_WAIT=0 "$T/home/.local/bin/vmb-testvm-testpkg" 2> "$T/err"
+}
+export -f clock_run
+check "a right guest clock: the browser starts with no warning" \
+  bash -c 'clock_run now && grep -q "^sh -c " $T/calls && ! grep -q clock $T/err'
+check "a stale guest clock: a warning, and the browser still starts" \
+  bash -c 'clock_run 1700000000 && grep -q "clock differs" $T/err && grep -q "^sh -c " $T/calls'
+check "a guest clock in the future is reported too" \
+  bash -c 'clock_run 4000000000 && grep -q "clock differs" $T/err'
+check "a small difference is left alone" \
+  bash -c 'clock_run $(( $(date +%s) - 5 )) && ! grep -q clock $T/err'
+check "shell code as the clock answer is never run and counts as no answer" \
+  bash -c "clock_run 'a[\$(touch \$T/pwned)]' && [ ! -e \$T/pwned ] && ! grep -q clock \$T/err && grep -q '^sh -c ' \$T/calls"
+check "an overlong number as the clock answer counts as no answer" \
+  bash -c 'clock_run 99999999999999999999999999 && ! grep -q clock $T/err'
+check "setup_clock lets chrony step at any time from the desktop clock device" \
+  bash -c 'source ./vm-browser.sh; vmsh() { cat; }; out=$(setup_clock) && grep -q "makestep 1 -1" <<< "$out" && grep -q "refclock PHC /dev/ptp_kvm" <<< "$out" && grep -q "^echo ptp_kvm\|ptp_kvm > /etc/modules-load.d" <<< "$out"'
