@@ -2,6 +2,24 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Isolated VMs (`--isolate`), tested 2026-12-03
+
+On a Fedora 45 desktop (libvirt user session, SELinux enforcing, passt 2026-10-02, no root): `tests/e2e.sh` with a Fedora 44 guest, a NAS on the local network as the LAN target and the desktop's libvirt bridge as its second address. RHEL desktops and RHEL guests were not run.
+
+| Scenario | Result |
+|---|---|
+| Existing VM switched with `--isolate`; root in the guest then removes the guest's own firewall: the desktop's loopback (through the gateway address), the desktop's LAN address, its bridge address and the NAS are unreachable | pass |
+| Same VM: HTTPS to the internet works; an IPv6 destination is unreachable | pass |
+| `--allow-port` with the NAS's port and a port open on the desktop: the NAS opens on that port; the desktop stays blocked on its port | pass |
+| Last launcher closes: the VM shuts down and the helper, its namespace and its listening port are gone | pass |
+| The VM started with `virsh start`, no helper: it has no network | pass |
+| The launcher starts helper and VM again | pass |
+| `--no-isolate`: the default network card is back and the internet works | pass |
+
+A new VM created with `--isolate --allow-port 22 --disposable` installed through the helper and gave the same results from inside (internet and the NAS's SSH open; the NAS's web port, the desktop and the gateway address closed). That run ended with an error after the checks, from a fault that is also on `main` without this change: a new VM created with `--disposable` fails when it saves its installed system. The same design runs on a hand-built RHEL 10.3 VM (not made by this script) with Prisma Access Browser. `tests/run.sh` has 34 unit checks for the options, the VM definition and the table.
+
+Not tested: an ISO install with `--isolate`, and desktops whose only resolver is on loopback or IPv6.
+
 ## File chooser in the VM, tested 2026-11-25
 
 A Fedora 44 guest built by `vm-browser.sh` (weak dependencies off), Chromium 158, shown through waypipe on GNOME's mutter running headless on a Fedora 45 host. RHEL 10 and Prisma Access Browser were not run.

@@ -18,6 +18,7 @@ cleanup() {
       'command -v subscription-manager >/dev/null && sudo subscription-manager unregister' >/dev/null 2>&1 || true
   fi
   virsh destroy "$NAME" >/dev/null 2>&1 || true
+  [ ! -x "$D/isolate-net" ] || "$D/isolate-net" stop || true
   virsh undefine "$NAME" --remove-all-storage >/dev/null 2>&1 || true
   rm -rf "$D" "$HOME/.local/bin/vmb-$NAME-"* "$HOME/.local/share/applications/vmb-$NAME-"*.desktop \
     "$HOME"/.local/share/icons/hicolor/*/apps/"vmb-$NAME-"*
@@ -198,6 +199,62 @@ VMB_KEEP_RUNNING=1 launch --version >/dev/null || true
 ssh -F none -i "$D/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" \
   -p "$(cat "$D/port")" admin@127.0.0.1 'sudo nft list table inet vm_browser' >/dev/null || fail "the network guard is not loaded after a reboot"
 pass "the launcher starts the VM again; the network guard is loaded at boot"
+
+# --isolate: the limits are enforced on the desktop, outside the VM. Root in the guest removes
+# the guard inside the VM, as a compromise would, and still reaches neither the desktop's
+# loopback (the control above shows it open on the default network without the guard), nor its
+# own addresses, nor the LAN, while the internet works. A port named with --allow-port opens on
+# the LAN, not on the desktop. The helper stops with the VM, and --no-isolate undoes it all.
+NETRUN="${XDG_RUNTIME_DIR:-/tmp/vm-browser-$(id -u)}/vm-browser-$NAME"
+./vm-browser.sh --name "$NAME" --isolate >/dev/null || fail "the run with --isolate failed"
+[ -S "$NETRUN/net.sock" ] || fail "--isolate: the helper's socket is missing"
+virsh dumpxml "$NAME" | grep -q '<interface' && fail "--isolate left the VM a libvirt network card"
+HOSTIP=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+python3 -m http.server --bind 0.0.0.0 "$LPORT" >/dev/null 2>&1 & http_pid=$!
+sleep 1
+GW=$("${ASSH[@]}" "ip -4 route show default | awk '{print \$3; exit}'")
+"${ASSH[@]}" 'sudo nft delete table inet vm_browser'
+iso_closed() {   # the desktop's loopback and addresses, and the LAN target on a port that is not allowed
+  [ "$(probe "$GW" "$LPORT")" = closed ] || fail "$1: the guest reaches its gateway address ($GW:$LPORT)"
+  [ "$(probe "$HOSTIP" "$LPORT")" = closed ] || fail "$1: the guest reaches the desktop's address $HOSTIP"
+  [ -z "${E2E_HOST_ADDR:-}" ] || [ "$(probe "$E2E_HOST_ADDR" "$LPORT")" = closed ] || fail "$1: the guest reaches the desktop's address $E2E_HOST_ADDR"
+}
+iso_closed "isolated, guard removed in the guest"
+if [ -n "${E2E_LAN_TARGET:-}" ]; then
+  [ "$(probe "${E2E_LAN_TARGET%:*}" "${E2E_LAN_TARGET#*:}")" = closed ] || fail "isolated, guard removed in the guest: the guest reaches the LAN ($E2E_LAN_TARGET)"
+fi
+"${SSH[@]}" 'curl -sSf -o /dev/null https://fedoraproject.org/' || fail "the isolated VM can't reach the internet"
+"${SSH[@]}" 'curl -sS -m 5 -o /dev/null https://[2620:52:3:1:dead:beef:cafe:fed3]/' 2>/dev/null && fail "the isolated VM has IPv6"
+grep -q 'meta nfproto ipv6 counter reject' "$NETRUN/rules.nft" || fail "the desktop's table does not reject IPv6"
+pass "--isolate: with the guard removed by root in the guest, the desktop${E2E_LAN_TARGET:+ and the LAN ($E2E_LAN_TARGET)} stay blocked; the internet works, IPv4 only"
+# --allow-port: the LAN target's port (if there is one) and the desktop's test port.
+ports=$LPORT${E2E_LAN_TARGET:+,${E2E_LAN_TARGET#*:}}
+./vm-browser.sh --name "$NAME" --allow-port "$ports" >/dev/null || fail "the run with --allow-port failed"
+grep -q "tcp dport { $ports } accept" "$NETRUN/rules.nft" || fail "--allow-port is not in the desktop's table"
+"${ASSH[@]}" 'sudo nft delete table inet vm_browser'
+iso_closed "with --allow-port $ports"
+if [ -n "${E2E_LAN_TARGET:-}" ]; then
+  [ "$(probe "${E2E_LAN_TARGET%:*}" "${E2E_LAN_TARGET#*:}")" = open ] || fail "--allow-port did not open the LAN ($E2E_LAN_TARGET)"
+fi
+"${ASSH[@]}" 'sudo systemctl restart vm-browser-netguard'
+kill "$http_pid" 2>/dev/null || true
+pass "--allow-port $ports:${E2E_LAN_TARGET:+ opens $E2E_LAN_TARGET;} the desktop stays blocked on an allowed port"
+launch --version | grep -q 'Mozilla Firefox' || fail "the launcher failed on the isolated VM"
+for _ in $(seq 1 100); do [ "$(virsh domstate "$NAME")" = "shut off" ] && [ ! -e "$NETRUN/net.sock" ] && break; sleep 3; done
+{ [ "$(virsh domstate "$NAME")" = "shut off" ] && [ ! -e "$NETRUN/net.sock" ] && [ ! -e "$NETRUN/pasta.pid" ]; } || fail "the helper still runs after the isolated VM shut down"
+# Started behind the launchers' back, with no helper: the VM may run, but with no network at all.
+virsh start "$NAME" >/dev/null 2>&1 || true
+sleep 20
+ss -Htln "sport = :$(cat "$D/port")" | grep -q . && fail "an isolated VM started without its helper has a network"
+[ ! -e "$NETRUN/net.sock" ] || fail "something started the helper"
+virsh destroy "$NAME" >/dev/null 2>&1 || true
+VMB_KEEP_RUNNING=1 launch --version | grep -q 'Mozilla Firefox' || fail "the launcher could not start the isolated VM again"
+[ -S "$NETRUN/net.sock" ] || fail "the launcher did not start the helper"
+pass "the helper stops with the VM, a VM started without it has no network, and the launcher starts both"
+./vm-browser.sh --name "$NAME" --no-isolate >/dev/null || fail "the run with --no-isolate failed"
+{ virsh dumpxml "$NAME" | grep -q "<backend type='passt'/>" && [ ! -e "$D/isolate.conf" ] && [ ! -e "$NETRUN/net.sock" ]; } || fail "--no-isolate left the VM isolated"
+"${SSH[@]}" 'curl -sSf -o /dev/null https://fedoraproject.org/' || fail "after --no-isolate the VM can't reach the internet"
+pass "--no-isolate: the default network is back"
 
 # #9, disposable mode: the VM's disk becomes a read-only base, and each session runs on an
 # overlay that is replaced when the VM stops. Files a session writes, as the browser user and as

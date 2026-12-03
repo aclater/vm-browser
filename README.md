@@ -44,6 +44,7 @@ You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 4 GB of free mem
 | Run RHEL in the VM | [RHEL guests](#rhel-guests) |
 | Throw away everything a session changed | [Disposable VMs](#disposable-vms) |
 | Let the VM reach your local network | `--lan` under [Options](#options) |
+| Enforce the network limits outside the VM | [Isolated VMs](#isolated-vms) |
 | Remove a VM | [Daily use](#daily-use) |
 
 ## Usage
@@ -92,6 +93,9 @@ The script registers the VM with the key.
 | `--port N` | first free from 2230 | Local SSH port |
 | `--memory GiB` / `--cpus N` / `--disk SIZE` | 4 / 4 / 12G | VM size (the disk is thin-provisioned) |
 | `--lan` | off | Let the VM reach your local network. Your desktop's loopback and its own addresses stay blocked. Applies to this run: a later run without it blocks the LAN again |
+| `--isolate` | off | Enforce the network limits on your desktop, outside the VM: internet only (see [Isolated VMs](#isolated-vms)). Stays on for later runs |
+| `--allow-port LIST` | — | With `--isolate`: ports the VM may also reach on local-network addresses, such as `22` or `22,8443/tcp,5353/udp` (TCP unless `/udp`). Repeatable. A later run with `--allow-port` replaces the list |
+| `--no-isolate` | — | Give the VM the default network again |
 | `--disposable` | off | Start every session from the installed system and discard the session's changes when the VM stops (see [Disposable VMs](#disposable-vms)). Stays on for later runs |
 | `--persistent` | on | Keep the VM's disk between sessions again |
 | `--update` | — | Install the guest's updates now. Needs no browser |
@@ -120,9 +124,37 @@ By default a VM keeps its disk, so anything that compromises it stays until you 
 - **How it works:** the installed system is kept read-only in `~/.local/share/vm-browser/<vm>/base.qcow2`. Each session runs on an empty overlay, `disk.qcow2`. The launcher makes a new overlay before it starts the VM, and again after the VM stops, so a session's changes are discarded, even changes made as root.
 - **What you lose:** downloads, browser profiles, bookmarks, saved passwords and sign-ins. Every session starts like a fresh install. This suits personal or one-off browsing, and suits a work browser you sign into every day less well: Prisma Access Browser needs you to sign in again in each session.
 - **Updates:** a session installs the day's updates as usual but loses them at shutdown, and never reboots for them. Run `--update` to install them into the installed system. The launcher shows a desktop notification when that is more than a week old.
-- **Script runs** (adding a browser, `--update`, `--lan`) change the installed system. They need the VM shut off with no browser open, and launchers refuse to start until the run has finished. If a run fails, its changes are discarded. If it is interrupted while saving them into the installed system, launchers refuse to start until the next run (for example `--update`) has finished the save.
+- **Script runs** (adding a browser, `--update`, `--lan`, `--isolate`) change the installed system. They need the VM shut off with no browser open, and launchers refuse to start until the run has finished. If a run fails, its changes are discarded. If it is interrupted while saving them into the installed system, launchers refuse to start until the next run (for example `--update`) has finished the save.
 - **An existing VM** made disposable keeps its current disk as the installed system, including anything a past session left there. To start clean, remove the VM and create it again with `--disposable`.
 - `--persistent` makes the VM keep its disk again.
+
+## Isolated VMs
+
+By default a firewall inside the VM keeps the browser away from your desktop and your local network (see [How it works](#how-it-works)). It stops the browser, but someone who gains root in the VM could remove it. `--isolate` enforces the limits on your desktop instead, where nothing in the VM can change them. It needs no root on the desktop.
+
+```
+# Internet only
+./vm-browser.sh --name work --isolate prisma
+
+# Internet, plus SSH to machines on your local network
+./vm-browser.sh --name work --isolate --allow-port 22
+
+# Back to the default network
+./vm-browser.sh --name work --no-isolate
+```
+
+It needs two more packages on the desktop: `sudo dnf install -y nftables util-linux`.
+
+- **Allowed:** the internet over IPv4, and DNS to the resolvers your desktop uses.
+- **Blocked:** your desktop (its loopback and all its own addresses), every private, shared and link-local range (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16` and other reserved ranges), multicast, broadcast and all IPv6. The VM gets no IPv6 address.
+- **`--allow-port`:** opens the listed ports to local-network addresses. Your desktop stays blocked on those ports too. The ports are not tied to one host: any address is reachable on them.
+- **Into the VM:** only your desktop's `127.0.0.1` reaches the VM's SSH, as without `--isolate`.
+- **Switching** an existing VM with `--isolate`, `--no-isolate` or a new `--allow-port` list shuts the VM down and starts it again, so close its browsers first. The setting stays until you change it. `--lan` does not apply to an isolated VM.
+- **Start the VM with its launchers or the script.** They start its network helper first. A VM started with a plain `virsh start` has no network at all: shut it down and use a launcher.
+- **Your desktop's resolvers and addresses** are read each time the VM starts. If they change while it runs (a new VPN, another network), restart the VM.
+- **A resolver on your desktop only** (`127.0.0.1` with no upstream listed in `/run/systemd/resolve/resolv.conf` or `/etc/resolv.conf`), or one reachable only over IPv6, is not supported: the VM refuses to start.
+
+How it works: a helper started with the VM makes a user namespace with its own network namespace, connects it to the outside with `pasta`, loads an nftables table inside it and only then starts `passt` there. The VM's network card is connected to that `passt`, so all its traffic passes the table. The helper and its namespace are removed when the VM stops. The firewall inside the VM stays as a second layer.
 
 ## How it works
 
@@ -140,7 +172,7 @@ your desktop (Wayland)                             VM (libvirt user session)
   - **always:** the gateway, your desktop's own addresses, multicast and broadcast;
   - **unless you pass `--lan`:** private, shared and link-local ranges (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`, `fc00::/7`, `fe80::/10`) and the VM's on-link networks, including the LAN's global IPv6 prefix, so your LAN, router and NAS are out of reach.
 
-  DNS, DHCP, IPv6 neighbour discovery and the internet work. The table is loaded at every boot before the VM's SSH server starts, and again when the VM's network changes, and launchers start a browser only once it is active. Until the VM has a gateway, it rejects all IPv4 but DHCP. Your desktop's addresses are taken when you run `vm-browser.sh` and can change later (a new VPN, a new IPv6 temporary address): run the script again for the VM to refresh them. The rules are enforced inside the VM: they stop the browser, which has no root rights, but a root compromise of the VM could remove them.
+  DNS, DHCP, IPv6 neighbour discovery and the internet work. The table is loaded at every boot before the VM's SSH server starts, and again when the VM's network changes, and launchers start a browser only once it is active. Until the VM has a gateway, it rejects all IPv4 but DHCP. Your desktop's addresses are taken when you run `vm-browser.sh` and can change later (a new VPN, a new IPv6 temporary address): run the script again for the VM to refresh them. The rules are enforced inside the VM: they stop the browser, which has no root rights, but a root compromise of the VM could remove them. `--isolate` enforces them on your desktop instead (see [Isolated VMs](#isolated-vms)).
 - **Users:** the browser runs as an unprivileged `browser` user, which the launchers reach with their own SSH key. Admin work uses a separate `admin` account with a different key and no password.
 - **Host key:** the script makes the VM's SSH host key itself and pins it in `known_hosts` before the VM first boots. Nothing else that might be listening on the local port is trusted with commands or credentials.
 - **SSH:** every connection to the VM, including the launchers', uses `ssh -F none`, so your `~/.ssh/config` and `/etc/ssh/ssh_config.d` don't apply. A `Host *` block there can't forward your SSH agent or X11 display into the VM.

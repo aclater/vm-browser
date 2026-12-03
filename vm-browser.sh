@@ -25,6 +25,16 @@ Options:
                        desktop's loopback and its own addresses (taken at setup)
                        stay blocked either way. A later run without --lan blocks
                        the LAN again
+  --isolate            Enforce the network limits on this desktop, outside the VM, where
+                       the guest can't change them: the VM reaches the internet and
+                       nothing else (not your desktop, not the local network, no
+                       private or link-local address, no IPv6). Kept for later runs.
+                       The VM must have no browser open
+  --allow-port LIST    With --isolate: ports the VM may also reach on local-network
+                       addresses, e.g. 22 or 22,8443/tcp,5353/udp (TCP unless /udp).
+                       Your desktop stays blocked. Repeatable; a later run with
+                       --allow-port replaces the list
+  --no-isolate         Go back to the default network (the guard inside the VM)
   --disposable         From now on, start every session from the installed system and
                        discard the session's changes when the VM stops: downloads,
                        browser profiles and sign-ins are not kept. The VM must be
@@ -36,7 +46,7 @@ Options:
 EOF
 }
 
-OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=4 CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0
+OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=4 CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 ISOLATE="" ALLOW_PORTS="" ALLOW_SET=""
 BROWSERS=() RPMS=()
 parse_args() {
 while [ $# -gt 0 ]; do
@@ -45,6 +55,8 @@ while [ $# -gt 0 ]; do
     --rhsm) RHSM=$(realpath "$2"); shift 2;; --rpm) RPMS+=("$(realpath "$2")"); shift 2;;
     --name) NAME=$2; shift 2;; --port) PORT=$2; shift 2;; --memory) MEM=$2; shift 2;;
     --cpus) CPUS=$2; shift 2;; --disk) DISK=$2; shift 2;; --lan) LAN=1; shift;; -h|--help) usage; exit 0;;
+    --isolate) ISOLATE=1; shift;; --no-isolate) ISOLATE=0; shift;;
+    --allow-port) ALLOW_PORTS+="${ALLOW_PORTS:+,}${2:-}"; ALLOW_SET=1; shift 2;;
     --disposable) DISPOSABLE=1; shift;; --persistent) DISPOSABLE=0; shift;; --update) UPDATE=1; shift;;
     chrome|chromium|brave|firefox|prisma) BROWSERS+=("$1"); shift;;
     *) echo "Unknown argument: $1"; usage; exit 1;;
@@ -52,8 +64,8 @@ while [ $# -gt 0 ]; do
 done
 case "$OS" in fedora) VER=${VER:-44};; rhel) VER=${VER:-10};; *) echo "--os must be fedora or rhel"; exit 1;; esac
 NAME=${NAME:-$OS$VER-browsers}
-[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] \
-  || { echo "Choose at least one browser or --rpm (or --update, --disposable, --persistent for an existing VM)."; usage; exit 1; }
+[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] \
+  || { echo "Choose at least one browser or --rpm (or --update, --disposable, --persistent, --isolate, --no-isolate, --allow-port for an existing VM)."; usage; exit 1; }
 check_options
 }
 
@@ -65,6 +77,22 @@ check_options() {
   [[ $MEM =~ ^[1-9][0-9]{0,2}$ ]] || die "--memory: whole GiB, such as 4"
   [[ $CPUS =~ ^[1-9][0-9]{0,2}$ ]] || die "--cpus: a number, such as 4"
   [[ $DISK =~ ^[1-9][0-9]{0,4}[MGT]?$ ]] || die "--disk: a size such as 12G"
+  [ -z "$ALLOW_SET" ] || [ "$ISOLATE" != 0 ] || die "--allow-port works only with --isolate"
+  [ "$ISOLATE" != 1 ] || [ "$LAN" = 0 ] || die "--isolate and --lan exclude each other; name single ports with --allow-port"
+  ALLOW_TCP="" ALLOW_UDP=""
+  [ -z "$ALLOW_SET" ] || split_ports "$ALLOW_PORTS" || die "--allow-port: ports from 1 to 65535, such as 22 or 22,8443/tcp,5353/udp"
+}
+# split_ports LIST: sets ALLOW_TCP and ALLOW_UDP (comma-separated numbers) from a list of
+# PORT, PORT/tcp and PORT/udp entries. Fails on anything else.
+split_ports() {
+  local e n; ALLOW_TCP="" ALLOW_UDP=""
+  [ -n "$1" ] && [[ $1 != ,* && $1 != *, && $1 != *,,* ]] || return 1
+  local IFS=,
+  for e in $1; do
+    [[ $e =~ ^([1-9][0-9]{0,4})(/(tcp|udp))?$ ]] || return 1
+    n=${BASH_REMATCH[1]}; [ "$n" -le 65535 ] || return 1
+    if [ "${BASH_REMATCH[3]}" = udp ]; then ALLOW_UDP+="${ALLOW_UDP:+,}$n"; else ALLOW_TCP+="${ALLOW_TCP:+,}$n"; fi
+  done
 }
 
 log() { printf '\n== %s\n' "$*"; }
@@ -81,6 +109,11 @@ setup() {
   for c in virsh qemu-img passt waypipe xorriso xorrisofs ssh scp curl gpgv gpg ip; do
     command -v "$c" >/dev/null || die "missing $c. Install: sudo dnf install libvirt-client libvirt-daemon-kvm qemu-kvm qemu-img passt waypipe xorriso openssh-clients curl gnupg2 iproute"
   done
+  if [ "$ISOLATE" = 1 ] || { [ -z "$ISOLATE" ] && is_isolated; }; then
+    for c in pasta nft unshare nsenter flock setsid; do
+      command -v "$c" >/dev/null || die "--isolate: missing $c. Install: sudo dnf install passt nftables util-linux"
+    done
+  fi
 }
 
 # ---------- ISO files (xorriso, which Fedora and RHEL both ship) ----------
@@ -187,7 +220,7 @@ fetch_fedora_cloud() {
 
 domain_xml() {  # $1 = extra <os> lines, $2 = extra devices
   cat <<EOF
-<domain type='kvm'>
+<domain type='kvm'$(is_isolated && echo " xmlns:qemu='$QEMU_NS'")>
   <name>$NAME</name>
   <description>vm-browser: $OS $VER</description>
   <memory unit='GiB'>$MEM</memory>
@@ -199,17 +232,23 @@ domain_xml() {  # $1 = extra <os> lines, $2 = extra devices
   <devices>
     <disk type='file' device='disk'><driver name='qemu' type='qcow2' discard='unmap'/><source file='$DIR/disk.qcow2'/><target dev='vda' bus='virtio'/></disk>
     $2
-    <interface type='user'>
-      <backend type='passt'/>
-      <portForward proto='tcp' address='127.0.0.1'><range start='$PORT' to='22'/></portForward>
-      <model type='virtio'/>
-    </interface>
+$(is_isolated || nic_xml "")
     <serial type='pty'/><console type='pty'/>
     <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>
     <memballoon model='virtio'/>
   </devices>
+$(is_isolated && isolated_nic_xml)
 </domain>
 EOF
+}
+# nic_xml MAC: the default network card. passt, started by libvirt, with the SSH port forward.
+nic_xml() {
+  echo "    <interface type='user'>"
+  [ -z "$1" ] || echo "      <mac address='$1'/>"
+  echo "      <backend type='passt'/>"
+  echo "      <portForward proto='tcp' address='127.0.0.1'><range start='$PORT' to='22'/></portForward>"
+  echo "      <model type='virtio'/>"
+  echo "    </interface>"
 }
 
 install_from_cloud_image() {
@@ -237,6 +276,7 @@ EOF
   ( umask 077; make_iso "$DIR/seed.iso" cidata "$DIR/user-data" "$DIR/meta-data" )
   rm -f "$DIR/user-data"   # it holds the host key; the seed disc keeps a copy for cloud-init
   domain_xml "" "<disk type='file' device='cdrom'><driver name='qemu' type='raw'/><source file='$DIR/seed.iso'/><target dev='sda' bus='sata'/><readonly/></disk>" > "$DIR/domain.xml"
+  net_up
   virsh define "$DIR/domain.xml" >/dev/null && virsh start "$NAME" >/dev/null
 }
 
@@ -291,16 +331,18 @@ EOF
   )
   # The install files hold the host key and, for boot ISOs, the activation key: removed however
   # the install ends.
-  trap 'virsh destroy "$NAME" >/dev/null 2>&1; rm -rf "$DIR/ks" "$DIR/oemdrv.iso" "$DIR/vmlinuz" "$DIR/initrd.img" "$DIR/install.xml"' EXIT
+  trap 'virsh destroy "$NAME" >/dev/null 2>&1; net_down; rm -rf "$DIR/ks" "$DIR/oemdrv.iso" "$DIR/vmlinuz" "$DIR/initrd.img" "$DIR/install.xml"' EXIT
   ( umask 077; make_iso "$DIR/oemdrv.iso" OEMDRV "$DIR/ks" ); rm -rf "$DIR/ks"
   qemu-img create -q -f qcow2 "$DIR/disk.qcow2" "$DISK"
   local cds="<disk type='file' device='cdrom'><driver name='qemu' type='raw'/><source file='$IMAGE'/><target dev='sda' bus='sata'/><readonly/></disk>
     <disk type='file' device='cdrom'><driver name='qemu' type='raw'/><source file='$DIR/oemdrv.iso'/><target dev='sdb' bus='sata'/><readonly/></disk>"
   domain_xml "<kernel>$DIR/vmlinuz</kernel><initrd>$DIR/initrd.img</initrd><cmdline>inst.stage2=hd:LABEL=$lesc inst.ks=hd:LABEL=OEMDRV:/ks.cfg inst.text console=ttyS0</cmdline>" "$cds" > "$DIR/install.xml"
+  net_up
   virsh create "$DIR/install.xml" >/dev/null       # transient: gone after the installer powers off
   local t=0; while virsh domstate "$NAME" >/dev/null 2>&1; do sleep 15; t=$((t+15)); [ $t -lt 3600 ] || die "installer did not finish within an hour (virsh console $NAME)"; done
   rm -f "$DIR/oemdrv.iso" "$DIR/vmlinuz" "$DIR/initrd.img" "$DIR/install.xml"; trap - EXIT
   domain_xml "" "" > "$DIR/domain.xml"
+  net_up
   virsh define "$DIR/domain.xml" >/dev/null && virsh start "$NAME" >/dev/null
 }
 
@@ -446,7 +488,7 @@ abort_maintenance() {
   if [ -e "$DIR/committing" ]; then
     echo "The installed system of VM $NAME was not saved completely. Run vm-browser.sh --name $NAME --update to finish it; until then its launchers don't start." >&2
   elif is_disposable; then
-    virsh destroy "$NAME" >/dev/null 2>&1; fresh_overlay
+    virsh destroy "$NAME" >/dev/null 2>&1; net_down; fresh_overlay
   fi
   rm -f "$RUN/maintenance"
 }
@@ -464,6 +506,7 @@ end_maintenance() {
   until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
     sleep 2; t=$((t+2)); [ $t -lt 300 ] || die "VM $NAME did not shut down; this run's changes are discarded"
   done
+  net_down
   # A launcher written by an older version doesn't wait for this run: a browser it opened ran
   # in this VM, and its session must not become the installed system.
   flock -w 120 8 || die "could not lock $RUN/lock"
@@ -510,19 +553,25 @@ host_addrs() {
 setup_netguard() {
   local addrs; addrs=$(host_addrs)
   log "Network guard (desktop loopback and own addresses blocked; LAN $([ "$LAN" = 1 ] && echo allowed || echo blocked))"
-  vmsh "$LAN" "$addrs" <<'EOF'
+  local tcp="" udp=""
+  if is_isolated; then tcp=$(conf_get ALLOW_TCP); udp=$(conf_get ALLOW_UDP); fi
+  vmsh "$LAN" "$addrs" "$tcp" "$udp" <<'EOF'
 set -e
 rpm -q nftables >/dev/null 2>&1 || dnf -y -q install nftables
 install -d /etc/vm-browser
-printf 'ALLOW_LAN=%q\nHOST_ADDRS=%q\n' "$1" "$2" > /etc/vm-browser/netguard.conf
+printf 'ALLOW_LAN=%q\nHOST_ADDRS=%q\nALLOW_TCP=%q\nALLOW_UDP=%q\n' "$1" "$2" "$3" "$4" > /etc/vm-browser/netguard.conf
 cat > /usr/local/sbin/vm-browser-netguard <<'GUARD'
 #!/bin/bash
 # vm-browser network guard: see setup_netguard in vm-browser.sh. Rejects the guest's traffic to
 # the gateway (passt maps it to the desktop's loopback), to the desktop's own addresses, to
 # multicast and broadcast and, unless ALLOW_LAN=1, to the LAN. DNS, DHCP and neighbour
 # discovery pass. Exits non-zero, with all IPv4 but DHCP rejected, while there is no gateway.
+# ALLOW_TCP and ALLOW_UDP (--isolate with --allow-port): ports that stay open to the LAN ranges;
+# the desktop enforces the same list outside the VM.
 set -euo pipefail
-ALLOW_LAN=0 HOST_ADDRS=""; . /etc/vm-browser/netguard.conf
+ALLOW_LAN=0 HOST_ADDRS="" ALLOW_TCP="" ALLOW_UDP=""; . /etc/vm-browser/netguard.conf
+ports='^[0-9]+(,[0-9]+)*$'
+[[ $ALLOW_TCP =~ $ports ]] || ALLOW_TCP=""; [[ $ALLOW_UDP =~ $ports ]] || ALLOW_UDP=""
 addr='^[0-9A-Fa-f.:]+(/[0-9]+)?$'
 gw4=$(ip -4 route show default | awk '{print $3; exit}')
 gw6=""
@@ -559,6 +608,8 @@ rules() {
   for a in "${host4[@]}"; do echo "  ip daddr $a counter reject"; done
   for a in "${host6[@]}"; do echo "  ip6 daddr $a counter reject"; done
   if [ "$ALLOW_LAN" != 1 ]; then
+    [ -z "$ALLOW_TCP" ] || echo "  ip daddr != { 224.0.0.0/4, 255.255.255.255 } tcp dport { $ALLOW_TCP } accept"
+    [ -z "$ALLOW_UDP" ] || echo "  ip daddr != { 224.0.0.0/4, 255.255.255.255 } udp dport { $ALLOW_UDP } accept"
     echo '  ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } counter reject'
     echo '  ip6 daddr { fc00::/7, fe80::/10 } counter reject'
     for a in "${net4[@]}"; do echo "  ip daddr $a counter reject"; done
@@ -608,6 +659,207 @@ systemctl enable vm-browser-netguard.service >/dev/null 2>&1
 systemctl restart vm-browser-netguard.service
 nft list table inet vm_browser >/dev/null
 EOF
+}
+
+# ---------- host-enforced isolation (--isolate) ----------
+# The network guard above runs inside the guest, where root could remove it. An isolated VM has
+# its limits enforced on this desktop instead, still without root: a helper ($DIR/isolate-net)
+# makes a user namespace with a network namespace of its own, connects that to the outside with
+# pasta, loads an nftables table inside it, and only then starts passt there. qemu's network
+# card is connected to that passt, so everything the guest sends passes the table:
+#   allowed: the internet; DNS to this desktop's resolvers; the --allow-port ports on
+#            local-network addresses
+#   blocked: this desktop (loopback and its own addresses), private, shared and link-local
+#            ranges, multicast, broadcast and all IPv6 (the guest gets IPv4 only)
+#   inbound: 127.0.0.1:PORT on this desktop to the guest's SSH, as without --isolate
+# The helper is started before the VM and stopped after it; the namespace and its rules go with
+# it. No helper, no network: a VM started without it has a card connected to nothing. The guard inside the VM
+# stays as a second layer. $DIR/isolate.conf (MAC and the allowed ports) marks an isolated VM.
+QEMU_NS=http://libvirt.org/schemas/domain/qemu/1.0
+is_isolated() { [ -f "${DIR:-/nonexistent}/isolate.conf" ]; }
+conf_get() { [ ! -f "$DIR/isolate.conf" ] || sed -n "s/^$1=//p" "$DIR/isolate.conf" | head -1; }
+random_mac() { printf '52:54:00:%02x:%02x:%02x\n' $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256)); }
+net_up() { ! is_isolated || "$DIR/isolate-net" start || die "could not start the isolated network of VM $NAME"; }
+net_down() { [ ! -x "$DIR/isolate-net" ] || "$DIR/isolate-net" stop || true; }
+# The helper's socket, in the launchers' folder for this VM. The path goes into a qemu option.
+net_socket() {
+  local s="${XDG_RUNTIME_DIR:-/tmp/vm-browser-$(id -u)}/vm-browser-$NAME/net.sock"
+  [[ $s =~ ^/[A-Za-z0-9._/-]+$ ]] || die "--isolate: unexpected runtime folder: $s"
+  echo "$s"
+}
+# The network card of an isolated VM: passed to qemu directly, because libvirt can only start
+# passt itself. It sits on the root bus; libvirt puts its own devices behind root ports.
+isolated_nic_xml() {
+  cat <<EOF
+  <qemu:commandline>
+    <qemu:arg value='-netdev'/>
+    <qemu:arg value='stream,id=vmbnet0,server=off,addr.type=unix,addr.path=$(net_socket)'/>
+    <qemu:arg value='-device'/>
+    <qemu:arg value='virtio-net-pci,netdev=vmbnet0,id=vmbnic0,mac=$(conf_get MAC),bus=pcie.0,addr=0x10'/>
+  </qemu:commandline>
+EOF
+}
+# write_isolation MAC: writes isolate.conf (with ALLOW_TCP and ALLOW_UDP as they are set) and
+# the helper. Both are replaced by renaming, so a running helper keeps reading its old file.
+write_isolation() {
+  [[ $1 =~ ^[0-9a-f]{2}(:[0-9a-f]{2}){5}$ ]] || die "unexpected MAC address for VM $NAME"
+  printf 'MAC=%s\nALLOW_TCP=%s\nALLOW_UDP=%s\n' "$1" "$ALLOW_TCP" "$ALLOW_UDP" > "$DIR/isolate.conf.new"
+  {
+    echo '#!/bin/bash'
+    echo "# vm-browser: the isolated network of one VM (--isolate). Generated; rerun vm-browser.sh to change it."
+    printf 'VM=%q DIR=%q\n' "$NAME" "$DIR"
+    cat <<'NETHELPER'
+# Usage: isolate-net start|stop. See "host-enforced isolation" in vm-browser.sh.
+set -euo pipefail
+BASE="${XDG_RUNTIME_DIR:-/tmp/vm-browser-$(id -u)}"; RUN="$BASE/vm-browser-$VM"
+mkdir -p -m 700 "$BASE" "$RUN"
+[ -O "$BASE" ] && [ -O "$RUN" ] && [ ! -L "$BASE" ] && [ ! -L "$RUN" ] || { echo "vm-browser: $RUN is not ours" >&2; exit 1; }
+addr4='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; ports='^[0-9]+(,[0-9]+)*$'
+conf() { sed -n "s/^$1=//p" "$DIR/isolate.conf" | head -1; }
+# The running helper holds a lock on net.lock for as long as it lives.
+running() { ! flock -n "$RUN/net.lock" true 2>/dev/null; }
+# stop_pid FILE NAME: ends the process whose ID is in FILE, if it is ours and is a NAME.
+stop_pid() {
+  local p; p=$(cat "$1" 2>/dev/null) || return 0
+  if [[ $p =~ ^[0-9]+$ ]] && [ -O "/proc/$p" ] && [[ $(cat "/proc/$p/comm" 2>/dev/null) == "$2"* ]]; then kill "$p" 2>/dev/null || true; fi
+  rm -f "$1"
+}
+# rules RESOLVERS DESKTOP_ADDRESSES: the table. One rule per address, so overlaps can't break it.
+rules() {
+  local a tcp udp; tcp=$(conf ALLOW_TCP); udp=$(conf ALLOW_UDP)
+  [[ -z $tcp || $tcp =~ $ports ]] && [[ -z $udp || $udp =~ $ports ]] || { echo "vm-browser: bad port list in $DIR/isolate.conf" >&2; return 1; }
+  echo 'table inet vm_browser_isolate {'
+  echo ' chain out {'
+  echo '  type filter hook output priority 0; policy accept;'
+  echo '  oif "lo" accept'
+  echo '  ct state established,related accept'
+  echo '  meta nfproto ipv6 counter reject'
+  for a in $1; do [[ $a =~ $addr4 ]] && echo "  ip daddr $a meta l4proto { tcp, udp } th dport 53 accept"; done
+  echo '  ip daddr { 224.0.0.0/4, 255.255.255.255 } counter drop'
+  for a in $2; do [[ $a =~ $addr4 ]] && echo "  ip daddr $a counter reject"; done
+  [ -z "$tcp" ] || echo "  tcp dport { $tcp } accept"
+  [ -z "$udp" ] || echo "  udp dport { $udp } accept"
+  echo '  ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 240.0.0.0/4 } counter reject'
+  echo ' }'
+  echo '}'
+}
+case "${1:-}" in
+  start)
+    if ! running; then
+      stop_pid "$RUN/pasta.pid" pasta; stop_pid "$RUN/passt.pid" passt; rm -f "$RUN/net.sock"
+      # Without the callers' lock files (8 and 9): the helper outlives them.
+      setsid "$0" run </dev/null >"$RUN/net.log" 2>&1 8>&- 9>&- &
+    fi
+    for _ in $(seq 1 150); do
+      [ -S "$RUN/net.sock" ] && running && exit 0
+      sleep 0.1
+    done
+    echo "vm-browser: the isolated network of $VM did not start:" >&2; tail -5 "$RUN/net.log" >&2 || true
+    "$0" stop; exit 1;;
+  stop)
+    stop_pid "$RUN/net.pid" isolate-net
+    for _ in $(seq 1 50); do running || break; sleep 0.1; done
+    stop_pid "$RUN/pasta.pid" pasta; stop_pid "$RUN/passt.pid" passt; rm -f "$RUN/net.sock";;
+  rules) rules "${2:-}" "${3:-}";;
+  run)
+    exec 7>"$RUN/net.lock"; flock -n 7 || exit 0
+    echo $$ > "$RUN/net.pid"
+    # This desktop's resolvers and its own addresses, as they are now (IPv4; the guest has no IPv6).
+    dns=$(awk '$1=="nameserver"{print $2}' /run/systemd/resolve/resolv.conf /etc/resolv.conf 2>/dev/null \
+          | grep -E "$addr4" | grep -v '^127\.' | sort -u | tr '\n' ' ') || true
+    hosts=$(ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -E "$addr4" | grep -v '^127\.' | sort -u | tr '\n' ' ') || true
+    [ -n "$dns" ] || { echo "vm-browser: this desktop has no IPv4 resolver other than loopback; --isolate needs one"; exit 1; }
+    rules "$dns" "$hosts" > "$RUN/rules.nft"
+    ns=""
+    cleanup() { [ -z "$ns" ] || kill "$ns" 2>/dev/null || true; stop_pid "$RUN/pasta.pid" pasta; stop_pid "$RUN/passt.pid" passt; rm -f "$RUN/net.sock" "$RUN/net.pid"; }
+    trap cleanup EXIT; trap 'exit 0' TERM INT
+    # A user and mount namespace that keeps this user's ID (passt refuses to run as root) and
+    # has the capabilities to make a network namespace and load rules into it.
+    unshare -U -m --map-user="$(id -u)" --map-group="$(id -g)" --keep-caps --kill-child \
+      /bin/bash "$0" inside "$dns" 7>&- &
+    ns=$!; wait "$ns";;
+  inside)
+    port=$(cat "$DIR/port"); [[ $port =~ ^[0-9]{4,5}$ ]] || { echo "vm-browser: bad port in $DIR/port"; exit 1; }
+    : > "$RUN/netns"
+    unshare -n /bin/bash -c 'mount --bind /proc/self/ns/net "$1"' _ "$RUN/netns"
+    # pasta connects the namespace to the outside. --no-map-gw: the gateway's address means the
+    # real gateway, never this desktop's loopback. -T/-U none: nothing in the namespace reaches
+    # the desktop's loopback ports. Only 127.0.0.1:PORT leads in.
+    pasta -4 --config-net --no-map-gw -t "127.0.0.1/$port" -u none -T none -U none \
+      --netns "$RUN/netns" --log-file "$RUN/pasta.log" --pid "$RUN/pasta.pid"
+    in=(nsenter "--net=$RUN/netns")
+    # passt starts only once the table is loaded.
+    "${in[@]}" nft -f "$RUN/rules.nft"
+    "${in[@]}" nft list table inet vm_browser_isolate >/dev/null
+    dargs=(); for d in $2; do dargs+=(-D "$d"); done
+    exec "${in[@]}" passt --foreground -4 --no-map-gw -a 10.0.2.15 -n 24 -g 10.0.2.2 "${dargs[@]}" \
+      -t "$port:22" -u none --socket "$RUN/net.sock" --pid "$RUN/passt.pid" --log-file "$RUN/passt.log";;
+  *) echo "Usage: $0 start|stop" >&2; exit 2;;
+esac
+NETHELPER
+  } > "$DIR/isolate-net.new"
+  chmod 755 "$DIR/isolate-net.new"
+  mv -f "$DIR/isolate-net.new" "$DIR/isolate-net"; mv -f "$DIR/isolate.conf.new" "$DIR/isolate.conf"
+}
+# redefine_net ISOLATED MAC: gives the existing VM the other kind of network card.
+redefine_net() {
+  local xml
+  virsh managedsave-remove "$NAME" >/dev/null 2>&1 || true
+  xml=$(virsh dumpxml --inactive "$NAME") || die "could not read the definition of VM $NAME"
+  xml=$(sed -e "/<interface type='user'>/,/<\/interface>/d" -e '/<qemu:commandline>/,/<\/qemu:commandline>/d' <<< "$xml")
+  [[ $xml == "<domain type='kvm'"* && $xml == *"  </devices>"* && $xml == *"</domain>" ]] || die "unexpected definition of VM $NAME"
+  ! grep -q '<interface' <<< "$xml" || die "VM $NAME has a network card vm-browser didn't make; not changing it"
+  if [ "$1" = 1 ]; then
+    xml="<domain type='kvm' xmlns:qemu='$QEMU_NS'>"$'\n'"${xml#*$'\n'}"
+    xml="${xml%'</domain>'}$(isolated_nic_xml)"$'\n</domain>'
+  else
+    xml=${xml/'  </devices>'/"$(nic_xml "$2")"$'\n  </devices>'}
+  fi
+  printf '%s\n' "$xml" > "$DIR/domain.xml"
+  virsh define "$DIR/domain.xml" >/dev/null || die "could not change the network card of VM $NAME"
+}
+# switch_isolation: applies --isolate, --no-isolate and --allow-port to an existing VM. The VM
+# is shut down for it, so no browser may be open.
+switch_isolation() {
+  local cur=0 want mac t=0
+  if is_isolated; then cur=1; fi
+  want=${ISOLATE:-$cur}
+  [ "$want" = 1 ] || [ -z "$ALLOW_SET" ] || die "--allow-port works only with --isolate"
+  [ "$want" = 0 ] || [ "$LAN" = 0 ] || die "VM $NAME is isolated, so --lan does not apply: name single ports with --allow-port, or pass --no-isolate"
+  if [ "$want" = 1 ] && [ $cur = 1 ] && [ -z "$ALLOW_SET" ]; then ALLOW_TCP=$(conf_get ALLOW_TCP); ALLOW_UDP=$(conf_get ALLOW_UDP); fi
+  if [ $cur = "$want" ]; then
+    [ "$want" = 1 ] || return 0
+    if [ "$ALLOW_TCP" = "$(conf_get ALLOW_TCP)" ] && [ "$ALLOW_UDP" = "$(conf_get ALLOW_UDP)" ]; then
+      write_isolation "$(conf_get MAC)"; return 0   # this version's helper
+    fi
+  fi
+  run_dir
+  if open_sessions; then die "VM $NAME has a browser open. Close its browsers and run this again"; fi
+  if [ $cur != "$want" ]; then
+    log "$([ "$want" = 1 ] && echo "Isolating VM $NAME on this desktop" || echo "Giving VM $NAME the default network again")"
+    # The network card moves to another slot and gets another name in the guest: its network
+    # profiles must not be tied to the old name.
+    if [ "$(virsh domstate "$NAME")" != running ]; then net_up; virsh start "$NAME" >/dev/null; fi
+    load_port; wait_vm
+    vmsh <<'EOF'
+command -v nmcli >/dev/null || exit 0
+nmcli -t -f UUID,TYPE connection show | awk -F: '$2 == "802-3-ethernet" {print $1}' | while read -r u; do
+  nmcli connection modify "$u" connection.interface-name "" || true
+done
+EOF
+  fi
+  if [ "$(virsh domstate "$NAME")" != "shut off" ]; then
+    virsh shutdown "$NAME" >/dev/null
+    until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
+      sleep 2; t=$((t+2)); [ $t -lt 300 ] || die "VM $NAME did not shut down; its network is unchanged"
+    done
+  fi
+  net_down
+  PORT=$(cat "$DIR/port")
+  mac=$(conf_get MAC)
+  [ -n "$mac" ] || mac=$(virsh dumpxml --inactive "$NAME" | sed -n "s/.*<mac address='\([0-9a-f:]*\)'.*/\1/p" | head -1)
+  if [ "$want" = 1 ]; then write_isolation "$mac"; else rm -f "$DIR/isolate.conf" "$DIR/isolate-net"; fi
+  redefine_net "$want" "$mac"
 }
 
 # ---------- browsers ----------
@@ -745,7 +997,13 @@ fresh() {
   virsh managedsave-remove "$VM" >/dev/null 2>&1   # a saved memory state belongs to the old overlay
   qemu-img create -q -f qcow2 -F qcow2 -b "$DIR/base.qcow2" "$DIR/disk.qcow2.new.$$" && mv -f "$DIR/disk.qcow2.new.$$" "$DIR/disk.qcow2"
 }
+# An isolated VM (--isolate) gets its network from a helper on this desktop, which must be up
+# before the VM starts and is stopped with it. Without it the VM has no network.
+net_up() { [ ! -f "$DIR/isolate.conf" ] || "$DIR/isolate-net" start; }
+net_down() { [ ! -x "$DIR/isolate-net" ] || "$DIR/isolate-net" stop; }
 start_vm() {   # with the lock held
+  [ "$(virsh domstate "$VM" 2>/dev/null)" = running ] || net_up \
+    || { rm -f "$RUN/session.$$"; echo "vm-browser: could not start the isolated network of $VM" >&2; exit 1; }
   case "$(virsh domstate "$VM" 2>/dev/null)" in
     running) ;;
     "shut off") fresh || { rm -f "$RUN/session.$$"; echo "vm-browser: could not make a new overlay for $VM" >&2; exit 1; }
@@ -843,7 +1101,7 @@ if [ $last -ne 0 ] && [ -z "${VMB_KEEP_RUNNING:-}" ]; then
       echo "vm-browser: VM $VM did not shut down; switching it off" >&2; virsh destroy "$VM" >/dev/null 2>&1
     fi
     # A disposable VM: this session's changes are discarded now, not only at the next start.
-    [ "$(virsh domstate "$VM" 2>/dev/null)" != "shut off" ] || fresh
+    if [ "$(virsh domstate "$VM" 2>/dev/null)" = "shut off" ]; then net_down; fresh; fi
   fi
   flock -u 9
 fi
@@ -914,13 +1172,15 @@ main() {
     [ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || die "VM $NAME doesn't exist yet; name a browser or --rpm to create it"
     [ ! -f "$DIR/disk.qcow2" ] && [ ! -f "$DIR/base.qcow2" ] || die "$DIR has a disk but no VM; remove that folder first"
     WANT_DISPOSABLE=${DISPOSABLE:-0}
+    if [ "$ISOLATE" = 1 ]; then write_isolation "$(random_mac)"; fi
     create_vm
     if [ "$WANT_DISPOSABLE" = 1 ]; then run_dir; echo $$ > "$RUN/maintenance"; trap abort_maintenance EXIT; MAINT=1; fi
   else
     if [ -n "$DISPOSABLE" ]; then WANT_DISPOSABLE=$DISPOSABLE; elif is_disposable; then WANT_DISPOSABLE=1; else WANT_DISPOSABLE=0; fi
     begin_maintenance
+    switch_isolation
   fi
-  [ "$(virsh domstate "$NAME")" = running ] || virsh start "$NAME" >/dev/null
+  if [ "$(virsh domstate "$NAME")" != running ]; then net_up; virsh start "$NAME" >/dev/null; fi
   load_port; wait_vm
   vm 'test -f /var/lib/vm-browser-base' 2>/dev/null || base_setup
   ensure_browser_key
