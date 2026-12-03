@@ -81,6 +81,8 @@ check "the end of maintenance writes the run's changes into the base, read-only,
   bash -c 'echo "shut off" > "$T/vstate"; m "touch \$DIR/base.qcow2; WANT_DISPOSABLE=1; begin_maintenance; echo running > \$T/vstate; end_maintenance; [ ! -e \$RUN/maintenance ] && [ \"\$(stat -c %a \$DIR/base.qcow2)\" = 400 ]" && c=$(line commit) && [ "$c" -gt "$(line shutdown)" ] && [ "$(grep -n -x create "$T/calls" | tail -1 | cut -d: -f1)" -gt "$c" ]'
 check "a persistent VM made disposable: its disk becomes the base" \
   bash -c 'echo "shut off" > "$T/vstate"; m "echo disk > \$DIR/disk.qcow2; WANT_DISPOSABLE=1; begin_maintenance; echo running > \$T/vstate; end_maintenance; [ \"\$(cat \$DIR/base.qcow2)\" = disk ] && [ ! -s \$DIR/disk.qcow2 ]" && ! grep -qx commit "$T/calls"'
+check "a VM created disposable: the run saves its disk as the base (the lock file is open for the save)" \
+  bash -c 'echo running > "$T/vstate"; m "echo disk > \$DIR/disk.qcow2; WANT_DISPOSABLE=1; new_maintenance; end_maintenance; [ \"\$(cat \$DIR/base.qcow2)\" = disk ] && [ ! -e \$RUN/maintenance ]"'
 check "--persistent: the base becomes the VM's disk again" \
   bash -c 'echo "shut off" > "$T/vstate"; m "echo base > \$DIR/base.qcow2; chmod 400 \$DIR/base.qcow2; : > \$DIR/disk.qcow2; WANT_DISPOSABLE=0; begin_maintenance; [ ! -e \$DIR/base.qcow2 ] && [ \"\$(cat \$DIR/disk.qcow2)\" = base ] && [ -z \"\$MAINT\" ]"'
 check "a shutdown that never comes discards the run's changes" \
