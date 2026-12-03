@@ -540,6 +540,61 @@ EOF
   if [ "$UPDATE" = 1 ]; then log "Installing updates"; vmsh <<< 'dnf -y -q upgrade'; fi
 }
 
+# setup_clock: a VM that was paused (the desktop slept, or libvirt saved the VM's memory at
+# shutdown and restored it at the next start) wakes up with the clock where it stopped, hours
+# or days back, and sign-ins and TLS fail. chrony alone does not repair that: by default it
+# steps the clock only in its first three updates after it starts. So chrony reads the desktop's
+# clock through KVM's clock device (ptp_kvm) every second, with no network involved, and may
+# step the guest's clock at any time. Even so, a running chronyd distrusts a source that jumps
+# and stays wrong for minutes (measured: chrony 4.9), while a restarted one steps within
+# seconds. A small service in the guest therefore watches chrony's reading of the desktop's
+# clock and restarts chronyd when the two differ by more than a second. The launcher waits for
+# the result before it starts the browser.
+setup_clock() {
+  vmsh <<'EOF'
+set -e
+rpm -q chrony >/dev/null 2>&1 || dnf -y -q install chrony
+c=/etc/chrony.conf
+echo ptp_kvm > /etc/modules-load.d/vm-browser-clock.conf
+modprobe ptp_kvm 2>/dev/null || true   # not on every desktop: chrony then keeps its network sources
+if ! grep -q '^# vm-browser clock$' "$c"; then
+  sed -i 's/^makestep /#&/' "$c"
+  printf '%s\n' '# vm-browser clock' 'makestep 1 -1' 'refclock PHC /dev/ptp_kvm poll 0 dpoll -1 offset 0' >> "$c"
+  systemctl enable chronyd >/dev/null 2>&1
+  systemctl restart chronyd
+fi
+cat > /usr/local/sbin/vm-browser-clock <<'WATCH'
+#!/bin/bash
+# vm-browser: restarts chronyd when this VM's clock differs from the desktop's by more than a
+# second (the VM was paused or restored). PHC0 is chrony's name for the desktop's clock device.
+while sleep 2; do
+  o=$(chronyc -c sources 2>/dev/null | awk -F, '$3 == "PHC0" { print $8; exit }')
+  [[ $o =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || continue
+  if awk -v o="$o" 'BEGIN { exit !(o > 1 || o < -1) }'; then
+    logger -t vm-browser-clock "clock differs from the desktop's by $o s: restarting chronyd"
+    systemctl restart chronyd; sleep 10
+  fi
+done
+WATCH
+chmod 755 /usr/local/sbin/vm-browser-clock
+restorecon /usr/local/sbin/vm-browser-clock 2>/dev/null || true
+cat > /etc/systemd/system/vm-browser-clock.service <<'UNIT'
+[Unit]
+Description=vm-browser: keep the clock in step with the desktop after a pause
+After=chronyd.service
+[Service]
+ExecStart=/usr/local/sbin/vm-browser-clock
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable vm-browser-clock.service >/dev/null 2>&1
+systemctl restart vm-browser-clock.service
+EOF
+}
+
 # ---------- network guard ----------
 # passt hands the guest's traffic for the gateway address to the desktop's 127.0.0.1, and its
 # traffic for any of the desktop's other addresses (libvirt and container bridges, VPNs, other
@@ -1048,6 +1103,24 @@ for _ in $(seq 1 60); do
   sleep 2
 done
 [ -n "$up" ] || { rm -f "$RUN/session.$$"; echo "vm-browser: VM $VM is not reachable, or its network guard isn't active" >&2; exit 1; }
+# A VM that was paused or restored from a saved state wakes with a stale clock, and sign-ins and
+# TLS fail until it is right. The guest corrects it from the desktop's clock within seconds
+# (setup_clock in vm-browser.sh): wait for that, up to 30 s (VMB_CLOCK_WAIT). What the VM answers is only ever
+# read as a number.
+clock_off() {
+  local g d
+  g=$("${SSH[@]}" date +%s 2>/dev/null | head -c 16); [[ $g =~ ^[0-9]{1,12}$ ]] || return 1
+  d=$(( g - $(date +%s) )); [ "${d#-}" -gt "${VMB_CLOCK_TOLERANCE:-10}" ]
+}
+waited=0
+while clock_off; do
+  if [ "$waited" -ge "${VMB_CLOCK_WAIT:-30}" ]; then
+    echo "vm-browser: VM $VM's clock differs from this desktop's; sign-ins and secure pages may fail (run vm-browser.sh --name $VM --update)" >&2
+    command -v notify-send >/dev/null && notify-send -a vm-browser "VM $VM: clock is wrong" "Sign-ins and secure pages may fail. Fix: vm-browser.sh --name $VM --update" 2>/dev/null
+    break
+  fi
+  sleep 2; waited=$((waited+2))
+done
 # ssh joins its arguments into one command line for the VM's shell: quote each one (URLs).
 # The browser starts through a short shell script that first tells the guest user's systemd and
 # D-Bus which display this connection has. Without it the portal's GTK backend, which they start
@@ -1195,6 +1268,7 @@ main() {
   ensure_browser_key
   ensure_guest_packages
   setup_netguard
+  setup_clock
   setup_updates
   warn_mixing
   local made=() have=() p

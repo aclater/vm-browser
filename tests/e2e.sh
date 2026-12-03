@@ -200,6 +200,26 @@ ssh -F none -i "$D/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictH
   -p "$(cat "$D/port")" admin@127.0.0.1 'sudo nft list table inet vm_browser' >/dev/null || fail "the network guard is not loaded after a reboot"
 pass "the launcher starts the VM again; the network guard is loaded at boot"
 
+# #33: a VM restored from a saved memory state wakes with a stale clock. The guest corrects it
+# from the desktop's clock device, and the launcher waits for that before it starts the browser.
+# Without the device in the guest (some nested setups) only the service is checked.
+adm() { ssh -F none -i "$D/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=5 -p "$(cat "$D/port")" admin@127.0.0.1 "$@"; }
+clock_diff() { local g; g=$(adm date +%s) && [[ $g =~ ^[0-9]+$ ]] || return 1; g=$(( g - $(date +%s) )); echo "${g#-}"; }
+adm 'systemctl is-active --quiet vm-browser-clock.service chronyd.service' || fail "the clock service or chronyd is not running in the VM"
+if adm 'test -e /dev/ptp_kvm'; then
+  boot=$(adm cat /proc/sys/kernel/random/boot_id)
+  virsh managedsave "$NAME" >/dev/null || fail "could not save the VM's memory state"
+  sleep 60
+  VMB_KEEP_RUNNING=1 launch --version | grep -q 'Mozilla Firefox' || fail "the launcher did not start the browser in the restored VM"
+  [ "$(adm cat /proc/sys/kernel/random/boot_id)" = "$boot" ] || fail "the VM booted instead of being restored: the check means nothing"
+  d=$(clock_diff) || fail "could not read the VM's clock"
+  [ "$d" -le 10 ] || fail "the restored VM's clock is $d s off after the launcher started the browser"
+  adm 'journalctl -q -b -t vm-browser-clock | grep -q "restarting chronyd"' || fail "the clock service did not act on the stale clock"
+  pass "a VM restored from a saved state has a right clock when the browser starts (#33)"
+else
+  pass "clock service active; no /dev/ptp_kvm in this guest, so the restore check is skipped (#33)"
+fi
+
 # --isolate: the limits are enforced on the desktop, outside the VM. Root in the guest removes
 # the guard inside the VM, as a compromise would, and still reaches neither the desktop's
 # loopback (the control above shows it open on the default network without the guard), nor its
@@ -255,7 +275,6 @@ pass "the helper stops with the VM, a VM started without it has no network, and 
 { virsh dumpxml "$NAME" | grep -q "<backend type='passt'/>" && [ ! -e "$D/isolate.conf" ] && [ ! -e "$NETRUN/net.sock" ]; } || fail "--no-isolate left the VM isolated"
 "${SSH[@]}" 'curl -sSf -o /dev/null https://fedoraproject.org/' || fail "after --no-isolate the VM can't reach the internet"
 pass "--no-isolate: the default network is back"
-
 # #9, disposable mode: the VM's disk becomes a read-only base, and each session runs on an
 # overlay that is replaced when the VM stops. Files a session writes, as the browser user and as
 # root (as a compromise would), are gone in the next session; runs of the script (maintenance)

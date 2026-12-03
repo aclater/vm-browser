@@ -19,6 +19,20 @@ On a Fedora 45 desktop (libvirt user session, SELinux enforcing, passt 2026-10-0
 A new VM created with `--isolate --allow-port 22 --disposable` installed through the helper and gave the same results from inside (internet and the NAS's SSH open; the NAS's web port, the desktop and the gateway address closed). That run ended with an error after the checks, from a fault that is also on `main` without this change: a new VM created with `--disposable` fails when it saves its installed system. The same design runs on a hand-built RHEL 10.3 VM (not made by this script) with Prisma Access Browser. `tests/run.sh` has 34 unit checks for the options, the VM definition and the table.
 
 Not tested: an ISO install with `--isolate`, and desktops whose only resolver is on loopback or IPv6.
+## Clock after a pause or a restore, tested 2026-12-03
+
+A Fedora 44 guest built by `vm-browser.sh` (chrony 4.9) on a Fedora 45 host. The offset is the guest's clock minus the host's, read over SSH about once a second.
+
+| Scenario | Result |
+|---|---|
+| Control, chronyd stopped: `virsh suspend` for 60 s, resume | 60 s behind, and it stays there |
+| chrony with the desktop's clock device and `makestep 1 -1`, no clock service: suspend 90 s | still 90 s behind after 12 s |
+| Same: `virsh managedsave`, 120 s, start | still 212 s behind after 4 minutes (chrony: "Root distance of PHC0 exceeds maxdistance"); `chronyc reset sources` did not help; restarting chronyd set it within 5 s |
+| With the clock service: suspend 90 s, resume | right (2 ms) after about 6 s |
+| With the clock service: `managedsave`, 150 s, then the launcher with `--version` | the VM was restored, not booted; 152 s behind at first; the launcher waited two rounds (about 4 s) and started Firefox with the clock right; the whole launch took 5.6 s |
+| Existing VM without the service, `vm-browser.sh --name VM --update` | chrony configured, service installed and active; no SELinux denials |
+
+Not tested: a desktop that really sleeps (only `virsh suspend`), pauses of hours or days, RHEL guests, RHEL desktops, and a guest without `/dev/ptp_kvm`.
 
 ## File chooser in the VM, tested 2026-11-25
 
