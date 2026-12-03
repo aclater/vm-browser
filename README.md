@@ -152,7 +152,7 @@ It needs two more packages on the desktop: `sudo dnf install -y nftables util-li
 - **Switching** an existing VM with `--isolate`, `--no-isolate` or a new `--allow-port` list shuts the VM down and starts it again, so close its browsers first. The setting stays until you change it. `--lan` does not apply to an isolated VM.
 - **Start the VM with its launchers or the script.** They start its network helper first. A VM started with a plain `virsh start` has no network at all: shut it down and use a launcher.
 - **Your desktop's resolvers and addresses** are read each time the VM starts. If they change while it runs (a new VPN, another network), restart the VM.
-- **A resolver on your desktop only** (`127.0.0.1` with no upstream listed in `/run/systemd/resolve/resolv.conf` or `/etc/resolv.conf`), or one reachable only over IPv6, is not supported: the VM refuses to start.
+- **A resolver on your desktop only** (`127.0.0.1` or `127.0.0.53` with no upstream listed in `/run/systemd/resolve/resolv.conf` or `/etc/resolv.conf`): the VM reaches it for DNS, and only DNS, through a forwarding address (`169.254.1.1`). It can then look up whatever names that resolver answers, local ones included, as a VM on the default network can. A resolver reachable only over IPv6 is not supported.
 
 How it works: a helper started with the VM makes a user namespace with its own network namespace, connects it to the outside with `pasta`, loads an nftables table inside it and only then starts `passt` there. The VM's network card is connected to that `passt`, so all its traffic passes the table. The helper and its namespace are removed when the VM stops. The firewall inside the VM stays as a second layer.
 

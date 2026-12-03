@@ -51,6 +51,8 @@ check "the helper starts passt only after the table is loaded and checked" \
   bash -c 'source ./vm-browser.sh; iso_env; h=$(cat "$DIR/isolate-net"); before "$h" "nft -f" "exec \"\${in[@]}\" passt" && before "$h" "nft list table inet vm_browser_isolate" "exec \"\${in[@]}\" passt"'
 check "the helper keeps the desktop's loopback out: no gateway mapping, no loopback forwards, SSH on 127.0.0.1 only" \
   bash -c 'source ./vm-browser.sh; iso_env; grep -q -- "pasta -4 --config-net --no-map-gw -t \"127.0.0.1/\$port\" -u none -T none -U none" "$DIR/isolate-net"'
+check "a desktop with only a loopback resolver: DNS, and nothing else, is forwarded from a link-local address" \
+  bash -c 'source ./vm-browser.sh; iso_env; grep -q "fwd=169.254.1.1; dns=\$fwd" "$DIR/isolate-net" && grep -q -- "fargs=(--dns-forward \"\$3\")" "$DIR/isolate-net" && r=$("$DIR/isolate-net" rules 169.254.1.1 "") && before "$r" "ip daddr 169.254.1.1 meta l4proto { tcp, udp } th dport 53 accept" "169.254.0.0/16" && [ "$(grep -c 169.254.1.1 <<< "$r")" = 1 ]'
 check "the helper refuses a port file that is not a port" \
   bash -c 'source ./vm-browser.sh; iso_env; echo "22 -t 80" > "$DIR/port"; ! "$DIR/isolate-net" inside 192.168.1.1 2>/dev/null'
 check "the allowed ports reach the guard inside the VM too" \

@@ -18,7 +18,9 @@ On a Fedora 45 desktop (libvirt user session, SELinux enforcing, passt 2026-10-0
 
 A new VM created with `--isolate --allow-port 22 --disposable` installed through the helper and gave the same results from inside (internet and the NAS's SSH open; the NAS's web port, the desktop and the gateway address closed). That run ended with an error after the checks, from a fault that is also on `main` without this change: a new VM created with `--disposable` fails when it saves its installed system. The same design runs on a hand-built RHEL 10.3 VM (not made by this script) with Prisma Access Browser. `tests/run.sh` has 34 unit checks for the options, the VM definition and the table.
 
-Not tested: an ISO install with `--isolate`, and desktops whose only resolver is on loopback or IPv6.
+A desktop whose only resolver is on loopback: in a namespace set up as the helper does, with pasta's DNS forwarding, names resolved over UDP and TCP through `169.254.1.1` while a direct connection to the resolver's loopback address was refused (Fedora 45, resolver `127.0.0.53`). The first end-to-end run of this on a VM is the one in CI, whose container has only a loopback resolver.
+
+Not tested: an ISO install with `--isolate`, and desktops whose only resolver is on IPv6.
 ## Clock after a pause or a restore, tested 2026-12-03
 
 A Fedora 44 guest built by `vm-browser.sh` (chrony 4.9) on a Fedora 45 host. The offset is the guest's clock minus the host's, read over SSH about once a second.

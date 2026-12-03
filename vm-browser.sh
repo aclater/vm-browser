@@ -832,7 +832,9 @@ case "${1:-}" in
     dns=$(awk '$1=="nameserver"{print $2}' /run/systemd/resolve/resolv.conf /etc/resolv.conf 2>/dev/null \
           | grep -E "$addr4" | grep -v '^127\.' | sort -u | tr '\n' ' ') || true
     hosts=$(ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -E "$addr4" | grep -v '^127\.' | sort -u | tr '\n' ' ') || true
-    [ -n "$dns" ] || { echo "vm-browser: this desktop has no IPv4 resolver other than loopback; --isolate needs one"; exit 1; }
+    # A desktop whose only resolver is on its loopback (a local caching resolver with no upstream
+    # list, a container): pasta forwards DNS, and only DNS, from this link-local address to it.
+    fwd=""; [ -n "$dns" ] || { fwd=169.254.1.1; dns=$fwd; }
     rules "$dns" "$hosts" > "$RUN/rules.nft"
     ns=""
     cleanup() { [ -z "$ns" ] || kill "$ns" 2>/dev/null || true; stop_pid "$RUN/pasta.pid" pasta; stop_pid "$RUN/passt.pid" passt; rm -f "$RUN/net.sock" "$RUN/net.pid"; }
@@ -840,7 +842,7 @@ case "${1:-}" in
     # A user and mount namespace that keeps this user's ID (passt refuses to run as root) and
     # has the capabilities to make a network namespace and load rules into it.
     unshare -U -m --map-user="$(id -u)" --map-group="$(id -g)" --keep-caps --kill-child \
-      /bin/bash "$0" inside "$dns" 7>&- &
+      /bin/bash "$0" inside "$dns" "$fwd" 7>&- &
     ns=$!; wait "$ns";;
   inside)
     port=$(cat "$DIR/port"); [[ $port =~ ^[0-9]{4,5}$ ]] || { echo "vm-browser: bad port in $DIR/port"; exit 1; }
@@ -849,7 +851,8 @@ case "${1:-}" in
     # pasta connects the namespace to the outside. --no-map-gw: the gateway's address means the
     # real gateway, never this desktop's loopback. -T/-U none: nothing in the namespace reaches
     # the desktop's loopback ports. Only 127.0.0.1:PORT leads in.
-    pasta -4 --config-net --no-map-gw -t "127.0.0.1/$port" -u none -T none -U none \
+    fargs=(); [ -z "${3:-}" ] || fargs=(--dns-forward "$3")
+    pasta -4 --config-net --no-map-gw -t "127.0.0.1/$port" -u none -T none -U none "${fargs[@]}" \
       --netns "$RUN/netns" --log-file "$RUN/pasta.log" --pid "$RUN/pasta.pid"
     in=(nsenter "--net=$RUN/netns")
     # passt starts only once the table is loaded.
