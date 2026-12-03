@@ -482,6 +482,15 @@ begin_maintenance() {
   flock -u 8
   MAINT=1
 }
+# new_maintenance: for a VM created disposable. The rest of the run is maintenance, as for an
+# existing one; the lock file is opened here, for end_maintenance to lock when it saves.
+new_maintenance() {
+  run_dir
+  exec 8>"$RUN/lock"
+  echo $$ > "$RUN/maintenance"
+  trap abort_maintenance EXIT
+  MAINT=1
+}
 # A run that fails discards what it changed in a disposable VM, unless it failed while writing
 # them into the base: then the overlay is kept for the next run to finish the write.
 abort_maintenance() {
@@ -1174,7 +1183,7 @@ main() {
     WANT_DISPOSABLE=${DISPOSABLE:-0}
     if [ "$ISOLATE" = 1 ]; then write_isolation "$(random_mac)"; fi
     create_vm
-    if [ "$WANT_DISPOSABLE" = 1 ]; then run_dir; echo $$ > "$RUN/maintenance"; trap abort_maintenance EXIT; MAINT=1; fi
+    if [ "$WANT_DISPOSABLE" = 1 ]; then new_maintenance; fi
   else
     if [ -n "$DISPOSABLE" ]; then WANT_DISPOSABLE=$DISPOSABLE; elif is_disposable; then WANT_DISPOSABLE=1; else WANT_DISPOSABLE=0; fi
     begin_maintenance
