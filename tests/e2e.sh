@@ -206,11 +206,11 @@ adm() { ssh -F none -i "$D/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o
 clock_diff() { local g; g=$(adm date +%s) && [[ $g =~ ^[0-9]+$ ]] || return 1; g=$(( g - $(date +%s) )); echo "${g#-}"; }
 adm 'systemctl is-active --quiet vm-browser-clock.service chronyd.service' || fail "the clock service or chronyd is not running in the VM"
 if adm 'test -e /dev/ptp_kvm'; then
+  boot=$(adm cat /proc/sys/kernel/random/boot_id)
   virsh managedsave "$NAME" >/dev/null || fail "could not save the VM's memory state"
   sleep 60
   VMB_KEEP_RUNNING=1 launch --version | grep -q 'Mozilla Firefox' || fail "the launcher did not start the browser in the restored VM"
-  boots=$(adm 'journalctl --list-boots -q | wc -l'); up=$(adm 'cut -d. -f1 /proc/uptime')
-  [ "$up" -gt 60 ] || fail "the VM booted instead of being restored (up $up s, $boots boots): the check means nothing"
+  [ "$(adm cat /proc/sys/kernel/random/boot_id)" = "$boot" ] || fail "the VM booted instead of being restored: the check means nothing"
   d=$(clock_diff) || fail "could not read the VM's clock"
   [ "$d" -le 10 ] || fail "the restored VM's clock is $d s off after the launcher started the browser"
   adm 'journalctl -q -b -t vm-browser-clock | grep -q "restarting chronyd"' || fail "the clock service did not act on the stale clock"
