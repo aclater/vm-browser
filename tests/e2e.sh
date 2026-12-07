@@ -258,11 +258,14 @@ if [ -n "${E2E_AUDIO:-}" ]; then
   guest_nodes sources 0 || fail "--audio out: the browser account's sound server has a sound-card input"
   timeout -s INT 14 pw-record --target vmb-e2e-sink -P '{ stream.capture.sink = true }' "$XDG_RUNTIME_DIR/heard.wav" >/dev/null 2>&1 & rec=$!
   sleep 2
-  "${SSH[@]}" 'head -c 1536000 /dev/urandom | paplay --raw --rate=48000 --channels=2 --format=s16le' || fail "the browser account could not play sound"
+  "${SSH[@]}" 'head -c 1536000 /dev/urandom | paplay --raw --rate=48000 --channels=2 --format=s16le' & play=$!
+  sleep 4; pw-dump > "$XDG_RUNTIME_DIR/playing.json" 2>/dev/null || true   # the desktop's streams while the VM plays
+  wait "$play" || fail "the browser account could not play sound"
   wait "$rec" || true
   peak=$(python3 -c 'import array,sys; d=open(sys.argv[1],"rb").read()[44:]; a=array.array("h"); a.frombytes(d[:len(d)//2*2]); print(max(map(abs,a)) if a else 0)' "$XDG_RUNTIME_DIR/heard.wav")
   [ "$peak" -gt 50 ] || { pw-link -l >&2 || true; fail "--audio out: nothing the VM played arrived at the desktop's sink (peak $peak)"; }
-  pw-cli ls Node | grep -q "vm-browser $NAME" || fail "the VM's stream is not named after the VM on the desktop"
+  grep -q "vm-browser $NAME" "$XDG_RUNTIME_DIR/playing.json" \
+    || { grep -E '"(node|media|application)\.name"' "$XDG_RUNTIME_DIR/playing.json" | sort -u >&2; fail "the VM's stream is not named after the VM on the desktop"; }
   pass "--audio out: what the browser account plays arrives at the desktop's PipeWire (peak $peak); the VM has no recording device"
   ./vm-browser.sh --name "$NAME" --audio duplex >/dev/null || fail "the run with --audio duplex failed"
   guest_pcm | grep -q 'capture' || fail "--audio duplex: the guest has no recording device: $(guest_pcm)"
