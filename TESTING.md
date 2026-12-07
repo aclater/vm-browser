@@ -2,6 +2,22 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Sound (`--audio`), tested 2026-12-07
+
+`tests/e2e.sh` on GitHub's runner, in a Fedora 44 container (libvirt user session, no root), with a Fedora 44 guest from the cloud image. The "desktop" is a PipeWire the test starts itself, with WirePlumber and one sink that discards what it gets; there is no sound hardware.
+
+| Scenario | Result |
+|---|---|
+| Existing VM switched with `--audio out`: it starts with a playback-only sound card on PipeWire; the guest gets its sound drivers and PipeWire | pass |
+| The guest has a playback device and no recording device; the browser account's sound server lists a sound-card output and no input | pass |
+| Noise the browser account plays through the PulseAudio interface arrives at the desktop's sink (recorded there, peak 29640 of 32767), in a stream named `vm-browser <name>` | pass |
+| `--audio duplex`: the guest has a recording device, and the browser account's sound server lists it | pass |
+| `--audio off`: the sound card is gone from the definition and from the guest | pass |
+
+`tests/run.sh` has 22 unit checks for the option, the VM definition and the switch.
+
+Not tested: sound heard on a real desktop (speakers, a Bluetooth headset), what a `duplex` VM records, a browser playing or recording, a new VM created with `--audio`, RHEL guests and desktops, ISO installs, and PipeWire restarting while the VM runs.
+
 ## Isolated VMs (`--isolate`), tested 2026-12-03
 
 On a Fedora 45 desktop (libvirt user session, SELinux enforcing, passt 2026-10-02, no root): `tests/e2e.sh` with a Fedora 44 guest, a NAS on the local network as the LAN target and the desktop's libvirt bridge as its second address. RHEL desktops and RHEL guests were not run.
