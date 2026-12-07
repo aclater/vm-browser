@@ -277,6 +277,23 @@ if [ -n "${E2E_AUDIO:-}" ]; then
   pass "--audio off: the sound card is gone"
 fi
 
+# --camera: the runner has no camera, so this covers what does not need one. A VM given a camera
+# that is not plugged in starts without it, its browser account may use video devices, and
+# --camera off takes the device out of the definition again.
+[ ! -e /sys/bus/usb/devices ] || ! grep -qsx 1d6b /sys/bus/usb/devices/*/idVendor || ! grep -qsx fffe /sys/bus/usb/devices/*/idProduct \
+  || fail "a USB device 1d6b:fffe is plugged in; the camera check needs an ID that is not"
+./vm-browser.sh --name "$NAME" --camera 1d6b:fffe > "$XDG_RUNTIME_DIR/camera.log" 2>&1 || { tail -20 "$XDG_RUNTIME_DIR/camera.log" >&2; fail "the run with --camera failed"; }
+grep -q "starts without a camera" "$XDG_RUNTIME_DIR/camera.log" || fail "--camera: no note that the camera is not plugged in"
+{ [ "$(cat "$D/camera")" = 1d6b:fffe ] && virsh dumpxml --inactive "$NAME" | grep -q "<vendor id='0x1d6b'/>" && virsh dumpxml --inactive "$NAME" | grep -q "<source startupPolicy='optional'"; } \
+  || fail "--camera: the VM's definition has no optional USB device with that ID"
+[ "$(virsh domstate "$NAME")" = running ] || fail "--camera: the VM did not start without its camera"
+adm 'id -nG browser' | tr ' ' '\n' | grep -qx video || fail "--camera: the browser account is not in the video group"
+adm 'modinfo uvcvideo' >/dev/null || fail "--camera: the guest has no camera driver"
+pass "--camera: a VM whose camera is unplugged starts without it; the guest has the driver and the browser account the video group"
+./vm-browser.sh --name "$NAME" --camera off >/dev/null || fail "the run with --camera off failed"
+{ [ ! -e "$D/camera" ] && ! virsh dumpxml --inactive "$NAME" | grep -q '<hostdev'; } || fail "--camera off left the VM a device of the desktop"
+pass "--camera off: the device is gone from the definition"
+
 # --isolate: the limits are enforced on the desktop, outside the VM. Root in the guest removes
 # the guard inside the VM, as a compromise would, and still reaches neither the desktop's
 # loopback (the control above shows it open on the default network without the guard), nor its

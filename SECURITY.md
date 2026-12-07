@@ -40,4 +40,5 @@ malicious `--rpm`, or a compromised vendor repository. In scope:
 
 Out of scope, documented in the README: the guest can show windows and, while one has focus,
 read the clipboard; browsers in the same VM share one account; the guest can reach the
-internet; and a VM given `--audio duplex` can record the desktop's microphone while it runs.
+internet; a VM given `--audio duplex` can record the desktop's microphone while it runs; and a VM
+given `--camera` can use that camera and its microphone while it runs.
