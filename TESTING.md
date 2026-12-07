@@ -2,6 +2,32 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Sound (`--audio`), tested 2026-12-07
+
+`tests/e2e.sh` on GitHub's runner, in a Fedora 44 container (libvirt user session, no root), with a Fedora 44 guest from the cloud image. The "desktop" is a PipeWire the test starts itself, with WirePlumber and one sink that discards what it gets; there is no sound hardware.
+
+| Scenario | Result |
+|---|---|
+| Existing VM switched with `--audio out`: it starts with a playback-only sound card on PipeWire; the guest gets its sound drivers and PipeWire | pass |
+| The guest has a playback device and no recording device; the browser account's sound server lists a sound-card output and no input | pass |
+| Noise the browser account plays through the PulseAudio interface arrives at the desktop's sink (recorded there, peak 29640 of 32767), in a stream named `vm-browser <name>` | pass |
+| `--audio duplex`: the guest has a recording device, and the browser account's sound server lists it | pass |
+| `--audio off`: the sound card is gone from the definition and from the guest | pass |
+
+`tests/run.sh` has 24 unit checks for the option, the VM definition, the switch and the guest setup.
+
+On a Fedora 45 desktop (QEMU 11.1, libvirt 12.6, PipeWire 1.6.12, SELinux enforcing, no root) with a Bluetooth headset as the default output:
+
+| Scenario | Result |
+|---|---|
+| A new Fedora 44 VM created with `--audio duplex firefox`: the guest has a sound card with playback and recording, the browser account is in the `audio` group, and its playback and recording streams appear on the desktop as `vm-browser <name>`, linked to the headset | pass |
+| The same two definition lines added by hand to a RHEL 10.3 VM not made by this script (PipeWire 1.4.11 in the guest): a tone played by the browser account with `pw-play` was heard in the headset | pass |
+| The same VM: sound played by its browser (Chromium-based) was heard in the headset | pass |
+| The same VM, in a call in its browser: the headset's microphone was heard at the other end and the call's sound in the headset | pass |
+| That VM idle, its recording stream connected: the headset stays in its music profile (A2DP). While the guest records, the headset changes to its call profile, and goes back within about 10 s of the recording ending | pass |
+
+Not tested: `--audio` run by the script on a RHEL guest, RHEL desktops, ISO installs, and PipeWire restarting while the VM runs.
+
 ## Isolated VMs (`--isolate`), tested 2026-12-03
 
 On a Fedora 45 desktop (libvirt user session, SELinux enforcing, passt 2026-10-02, no root): `tests/e2e.sh` with a Fedora 44 guest, a NAS on the local network as the LAN target and the desktop's libvirt bridge as its second address. RHEL desktops and RHEL guests were not run.

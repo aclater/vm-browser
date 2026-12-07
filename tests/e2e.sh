@@ -8,9 +8,11 @@ cd "$(dirname "$0")/.."
 NAME=${E2E_NAME:-vmb-e2e-$$}
 export LIBVIRT_DEFAULT_URI=qemu:///session
 D="$HOME/.local/share/vm-browser/$NAME"
-sway_pid=""
+sway_pid="" snd_pids=""
 cleanup() {
   [ -z "$sway_pid" ] || kill "$sway_pid" 2>/dev/null || true
+  # shellcheck disable=SC2086  # a list of process IDs
+  [ -z "$snd_pids" ] || kill $snd_pids 2>/dev/null || true
   # A RHEL VM is unregistered first, so it doesn't stay listed in the Red Hat account.
   if [ -f "$D/id_ed25519" ] && [ -f "$D/port" ]; then
     ssh -F none -i "$D/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
@@ -218,6 +220,61 @@ if adm 'test -e /dev/ptp_kvm'; then
   pass "a VM restored from a saved state has a right clock when the browser starts (#33)"
 else
   pass "clock service active; no /dev/ptp_kvm in this guest, so the restore check is skipped (#33)"
+fi
+
+# --audio: the VM's sound goes through the desktop's PipeWire. CI only (E2E_AUDIO=1): the test
+# starts a PipeWire of its own with one sink that discards what it gets, and refuses if one is
+# already running, so it never plays noise on a real desktop. Playback only: what the browser
+# account plays through PipeWire's PulseAudio interface arrives at the desktop's sink, and the VM
+# has nothing to record from. Duplex: it has. Off: no sound card.
+if [ -n "${E2E_AUDIO:-}" ]; then
+  pw-cli info 0 >/dev/null 2>&1 && fail "E2E_AUDIO: a PipeWire is already running for this user; this check brings its own"
+  bus=$(dbus-daemon --session --fork --print-address=1 --print-pid=1)
+  snd_pids=$(sed -n 2p <<< "$bus")
+  DBUS_SESSION_BUS_ADDRESS=$(sed -n 1p <<< "$bus") pipewire > "$XDG_RUNTIME_DIR/pipewire.log" 2>&1 & snd_pids+=" $!"
+  for _ in $(seq 1 50); do pw-cli info 0 >/dev/null 2>&1 && break; sleep 0.2; done
+  DBUS_SESSION_BUS_ADDRESS=$(sed -n 1p <<< "$bus") wireplumber > "$XDG_RUNTIME_DIR/wireplumber.log" 2>&1 & snd_pids+=" $!"
+  pw-cli create-node adapter '{ factory.name=support.null-audio-sink node.name=vmb-e2e-sink media.class=Audio/Sink object.linger=true audio.position=[FL FR] }' >/dev/null \
+    || fail "could not make a sink in the test's PipeWire"
+  guest_pcm() { adm 'cat /proc/asound/pcm 2>/dev/null' || true; }
+  # guest_nodes KIND WANT: waits until the browser account's sound server lists (WANT=1) a
+  # sound-card sink or source, or fails if it lists one (WANT=0, after the server has answered).
+  guest_nodes() {
+    local out
+    for _ in $(seq 1 30); do
+      out=$("${SSH[@]}" "pactl list short $1" 2>/dev/null) && { [ "$2" = 0 ] || grep -q "alsa_" <<< "$out"; } && break
+      sleep 2
+    done
+    out=$(grep -v '\.monitor' <<< "$out" | grep -c "alsa_") || true
+    if [ "$2" = 1 ]; then [ "$out" -gt 0 ]; else [ "$out" = 0 ]; fi
+  }
+  ./vm-browser.sh --name "$NAME" --audio out >/dev/null || { tail -20 "$XDG_RUNTIME_DIR/pipewire.log" "$XDG_RUNTIME_DIR/wireplumber.log" >&2; fail "the run with --audio out failed"; }
+  { [ "$(cat "$D/audio")" = out ] && virsh dumpxml "$NAME" | grep -q "<codec type='output'/>" && virsh dumpxml "$NAME" | grep -q "<audio id='1' type='pipewire'"; } \
+    || fail "--audio out: the VM's definition has no playback-only sound card on PipeWire"
+  adm 'sudo dnf -y -q install pulseaudio-utils' >/dev/null || fail "could not install the test's player in the VM"
+  guest_pcm | grep -q 'playback' || fail "--audio out: the guest has no playback device: $(guest_pcm)"
+  guest_pcm | grep -q 'capture' && fail "--audio out: the guest has a recording device: $(guest_pcm)"
+  guest_nodes sinks 1 || fail "--audio out: the browser account's sound server has no sound-card output"
+  guest_nodes sources 0 || fail "--audio out: the browser account's sound server has a sound-card input"
+  timeout -s INT 14 pw-record --target vmb-e2e-sink -P '{ stream.capture.sink = true }' "$XDG_RUNTIME_DIR/heard.wav" >/dev/null 2>&1 & rec=$!
+  sleep 2
+  "${SSH[@]}" 'head -c 1536000 /dev/urandom | paplay --raw --rate=48000 --channels=2 --format=s16le' & play=$!
+  sleep 4; pw-dump > "$XDG_RUNTIME_DIR/playing.json" 2>/dev/null || true   # the desktop's streams while the VM plays
+  wait "$play" || fail "the browser account could not play sound"
+  wait "$rec" || true
+  peak=$(python3 -c 'import array,sys; d=open(sys.argv[1],"rb").read()[44:]; a=array.array("h"); a.frombytes(d[:len(d)//2*2]); print(max(map(abs,a)) if a else 0)' "$XDG_RUNTIME_DIR/heard.wav")
+  [ "$peak" -gt 50 ] || { pw-link -l >&2 || true; fail "--audio out: nothing the VM played arrived at the desktop's sink (peak $peak)"; }
+  grep -q "vm-browser $NAME" "$XDG_RUNTIME_DIR/playing.json" \
+    || { grep -E '"(node|media|application)\.name"' "$XDG_RUNTIME_DIR/playing.json" | sort -u >&2; fail "the VM's stream is not named after the VM on the desktop"; }
+  pass "--audio out: what the browser account plays arrives at the desktop's PipeWire (peak $peak); the VM has no recording device"
+  ./vm-browser.sh --name "$NAME" --audio duplex >/dev/null || fail "the run with --audio duplex failed"
+  guest_pcm | grep -q 'capture' || fail "--audio duplex: the guest has no recording device: $(guest_pcm)"
+  guest_nodes sources 1 || fail "--audio duplex: the browser account's sound server has no sound-card input"
+  pass "--audio duplex: the VM has a recording device"
+  ./vm-browser.sh --name "$NAME" --audio off >/dev/null || fail "the run with --audio off failed"
+  { [ ! -e "$D/audio" ] && ! virsh dumpxml "$NAME" | grep -q '<sound' && virsh dumpxml "$NAME" | grep -q "<audio id='1' type='none'/>"; } || fail "--audio off left the VM a sound card"
+  [ -z "$(guest_pcm)" ] || fail "--audio off: the guest still has a sound device: $(guest_pcm)"
+  pass "--audio off: the sound card is gone"
 fi
 
 # --isolate: the limits are enforced on the desktop, outside the VM. Root in the guest removes
