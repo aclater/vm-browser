@@ -45,6 +45,7 @@ You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 4 GB of free mem
 | Throw away everything a session changed | [Disposable VMs](#disposable-vms) |
 | Let the VM reach your local network | `--lan` under [Options](#options) |
 | Enforce the network limits outside the VM | [Isolated VMs](#isolated-vms) |
+| Hear the VM's browsers, or use a microphone in them | [Sound](#sound) |
 | Remove a VM | [Daily use](#daily-use) |
 
 ## Usage
@@ -203,6 +204,7 @@ It needs one more package on the desktop: `sudo dnf install -y qemu-audio-pipewi
 - **`duplex`:** the VM also gets a microphone input. While the VM runs, anything in it, a compromised browser included, can record what your desktop's default microphone hears, whether or not a call is open. Your desktop's mixer shows the recording stream and can mute it.
 - **Switching** the mode on an existing VM shuts it down and starts it again, so close its browsers first. The setting stays until you change it.
 - **PipeWire must be running** on your desktop when the VM starts. A VM with sound does not start without it.
+- **Bluetooth headsets** play in their music profile while nothing in the VM records. When something in a `duplex` VM records, the desktop changes the headset to its call profile, as it does for any program, and back shortly after the recording ends.
 - **In the VM** the script installs PipeWire, its PulseAudio interface, the kernel's sound drivers (`kernel-modules`) and adds the browser account to the `audio` group.
 
 ## Notes and limitations
@@ -218,7 +220,7 @@ It needs one more package on the desktop: `sudo dnf install -y qemu-audio-pipewi
 
 ## Testing
 
-Every pull request that changes the script runs ShellCheck, 148 unit checks that need no VM, and an end-to-end test that builds a real Fedora VM on GitHub's runner. [TESTING.md](TESTING.md) lists what was tested on a desktop and on the runner, with dates and results.
+Every pull request that changes the script runs ShellCheck, 284 unit checks that need no VM, and an end-to-end test that builds a real Fedora VM on GitHub's runner. [TESTING.md](TESTING.md) lists what was tested on a desktop and on the runner, with dates and results.
 
 ## Security and contributing
 

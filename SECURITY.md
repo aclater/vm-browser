@@ -39,5 +39,5 @@ malicious `--rpm`, or a compromised vendor repository. In scope:
 - credentials (the RHEL activation key, SSH keys) ending up somewhere they shouldn't.
 
 Out of scope, documented in the README: the guest can show windows and, while one has focus,
-read the clipboard; browsers in the same VM share one account; and the guest can reach the
-internet.
+read the clipboard; browsers in the same VM share one account; the guest can reach the
+internet; and a VM given `--audio duplex` can record the desktop's microphone while it runs.
