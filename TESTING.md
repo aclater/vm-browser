@@ -22,9 +22,10 @@ On a Fedora 45 desktop (QEMU 11.1, libvirt 12.6, PipeWire 1.6.12, SELinux enforc
 |---|---|
 | A new Fedora 44 VM created with `--audio duplex firefox`: the guest has a sound card with playback and recording, the browser account is in the `audio` group, and its playback and recording streams appear on the desktop as `vm-browser <name>`, linked to the headset | pass |
 | The same two definition lines added by hand to a RHEL 10.3 VM not made by this script (PipeWire 1.4.11 in the guest): a tone played by the browser account with `pw-play` was heard in the headset | pass |
+| The same VM: sound played by its browser (Chromium-based) was heard in the headset | pass |
 | That VM idle, its recording stream connected: the headset stays in its music profile (A2DP). While the guest records, the headset changes to its call profile, and goes back within about 10 s of the recording ending | pass |
 
-Not tested: what a `duplex` VM records (a 4 s recording in the RHEL guest ran, but the room was quiet and its level shows nothing), a browser playing or recording, `--audio` run by the script on a RHEL guest, RHEL desktops, ISO installs, and PipeWire restarting while the VM runs.
+Not tested: what a `duplex` VM records (a 4 s recording in the RHEL guest ran, but the room was quiet and its level shows nothing), a browser recording, `--audio` run by the script on a RHEL guest, RHEL desktops, ISO installs, and PipeWire restarting while the VM runs.
 
 ## Isolated VMs (`--isolate`), tested 2026-12-03
 
