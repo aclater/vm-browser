@@ -14,7 +14,7 @@ What was tested, where, and the result. Every pull request that changes the scri
 | `--audio duplex`: the guest has a recording device, and the browser account's sound server lists it | pass |
 | `--audio off`: the sound card is gone from the definition and from the guest | pass |
 
-`tests/run.sh` has 22 unit checks for the option, the VM definition and the switch.
+`tests/run.sh` has 24 unit checks for the option, the VM definition, the switch and the guest setup.
 
 Not tested: sound heard on a real desktop (speakers, a Bluetooth headset), what a `duplex` VM records, a browser playing or recording, a new VM created with `--audio`, RHEL guests and desktops, ISO installs, and PipeWire restarting while the VM runs.
 
