@@ -98,6 +98,7 @@ The script registers the VM with the key.
 | `--no-isolate` | — | Give the VM the default network again |
 | `--disposable` | off | Start every session from the installed system and discard the session's changes when the VM stops (see [Disposable VMs](#disposable-vms)). Stays on for later runs |
 | `--persistent` | on | Keep the VM's disk between sessions again |
+| `--audio off\|out\|duplex` | `off` | Sound for the VM's browsers through your desktop's PipeWire: playback only, or playback and microphone (see [Sound](#sound)). Stays for later runs |
 | `--update` | — | Install the guest's updates now. Needs no browser |
 
 ## Daily use
@@ -180,6 +181,29 @@ your desktop (Wayland)                             VM (libvirt user session)
 - **File chooser:** the VM has no desktop session, so the launcher's start command first tells the VM user's systemd and D-Bus which display this connection uses (the name changes with every connection), clears a failed file chooser portal service and restarts a running one. Without that, a portal installed in the VM can't show its window, and the browser's attach dialogs never appear. The VM also gets `libglvnd-gles`: without it a browser without a portal aborts when it opens its own file chooser. Existing VMs get the package on their next run of `vm-browser.sh` (`--update` included). With two browsers open in one VM, the newest start decides which window the portal's dialogs use; closing that one while the other stays open leaves the dialogs unavailable until the next start. If a browser ends with an error, the launcher says so in a notification.
 - **Clock:** a VM that was paused wakes with its clock where it stopped: when your desktop slept with a browser open, or when libvirt saved the VM's memory at shutdown and restored it at the next start. Sign-ins and secure pages then fail. The VM's time service (chrony) therefore reads your desktop's clock directly, through KVM's clock device (`ptp_kvm`), with no network needed, and a small service in the VM (`vm-browser-clock`) restarts chrony when the two differ by more than a second, which sets the clock at once. The clock is right again within about 15 seconds. Launchers wait for that, up to 30 seconds, before they start the browser, and warn in a notification if the clock is still wrong. Existing VMs get this on their next run of `vm-browser.sh` (`--update` included). Where the desktop can't offer the clock device, chrony keeps its network time sources, which correct a stale clock slowly or not at all.
 - **Launchers:** each is built from the package's own `.desktop` file (name, command, icon and window class), so it appears in your app menu with the browser's real icon. The VM's answers are treated as hostile: the start command must be a plain path (letters, digits and `._+-/`) or the launcher isn't written, it goes into the launcher as a quoted value rather than code, and names are stripped of control characters.
+
+## Sound
+
+A VM has no sound by default. `--audio` gives it a sound card whose output, and if you choose so its input, goes through your desktop's PipeWire. Your desktop decides where the sound plays (speakers, a Bluetooth headset) and lists the VM in its mixer as the stream `vm-browser <name>`, like any other program. No device of your desktop is handed to the VM.
+
+```
+# Playback only
+./vm-browser.sh --name personal --audio out
+
+# Playback and your microphone, for calls
+./vm-browser.sh --name work --audio duplex
+
+# No sound again
+./vm-browser.sh --name work --audio off
+```
+
+It needs one more package on the desktop: `sudo dnf install -y qemu-audio-pipewire`.
+
+- **`out`:** the VM's sound card has a playback part only. The VM has nothing to record from, and nothing in the VM can change that: the mode is part of the VM's definition on your desktop.
+- **`duplex`:** the VM also gets a microphone input. While the VM runs, anything in it, a compromised browser included, can record what your desktop's default microphone hears, whether or not a call is open. Your desktop's mixer shows the recording stream and can mute it.
+- **Switching** the mode on an existing VM shuts it down and starts it again, so close its browsers first. The setting stays until you change it.
+- **PipeWire must be running** on your desktop when the VM starts. A VM with sound does not start without it.
+- **In the VM** the script installs PipeWire, its PulseAudio interface, the kernel's sound drivers (`kernel-modules`) and adds the browser account to the `audio` group.
 
 ## Notes and limitations
 

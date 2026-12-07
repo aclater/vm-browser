@@ -40,14 +40,18 @@ Options:
                        browser profiles and sign-ins are not kept. The VM must be
                        shut off
   --persistent         Keep the VM's disk between sessions again (the default)
+  --audio MODE         Sound for the VM's browsers, through this desktop's PipeWire:
+                       off (the default), out (playback only: the VM has no way to
+                       record) or duplex (playback and this desktop's microphone).
+                       Kept for later runs. The VM must have no browser open
   --update             Install the guest's updates now (for a disposable VM: into its
                        installed system). Needs no browser
   -h, --help
 EOF
 }
 
-OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=4 CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 ISOLATE="" ALLOW_PORTS="" ALLOW_SET=""
-BROWSERS=() RPMS=()
+OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=4 CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 ISOLATE="" ALLOW_PORTS="" ALLOW_SET="" AUDIO=""
+BROWSERS=() RPMS=() AUDIO_SET=""
 parse_args() {
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -57,6 +61,7 @@ while [ $# -gt 0 ]; do
     --cpus) CPUS=$2; shift 2;; --disk) DISK=$2; shift 2;; --lan) LAN=1; shift;; -h|--help) usage; exit 0;;
     --isolate) ISOLATE=1; shift;; --no-isolate) ISOLATE=0; shift;;
     --allow-port) ALLOW_PORTS+="${ALLOW_PORTS:+,}${2:-}"; ALLOW_SET=1; shift 2;;
+    --audio) AUDIO=${2:-}; AUDIO_SET=1; shift 2;;
     --disposable) DISPOSABLE=1; shift;; --persistent) DISPOSABLE=0; shift;; --update) UPDATE=1; shift;;
     chrome|chromium|brave|firefox|prisma) BROWSERS+=("$1"); shift;;
     *) echo "Unknown argument: $1"; usage; exit 1;;
@@ -64,8 +69,8 @@ while [ $# -gt 0 ]; do
 done
 case "$OS" in fedora) VER=${VER:-44};; rhel) VER=${VER:-10};; *) echo "--os must be fedora or rhel"; exit 1;; esac
 NAME=${NAME:-$OS$VER-browsers}
-[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] \
-  || { echo "Choose at least one browser or --rpm (or --update, --disposable, --persistent, --isolate, --no-isolate, --allow-port for an existing VM)."; usage; exit 1; }
+[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] \
+  || { echo "Choose at least one browser or --rpm (or --update, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio for an existing VM)."; usage; exit 1; }
 check_options
 }
 
@@ -79,6 +84,7 @@ check_options() {
   [[ $DISK =~ ^[1-9][0-9]{0,4}[MGT]?$ ]] || die "--disk: a size such as 12G"
   [ -z "$ALLOW_SET" ] || [ "$ISOLATE" != 0 ] || die "--allow-port works only with --isolate"
   [ "$ISOLATE" != 1 ] || [ "$LAN" = 0 ] || die "--isolate and --lan exclude each other; name single ports with --allow-port"
+  [ -z "$AUDIO_SET" ] || is_audio_mode "$AUDIO" || die "--audio: off, out or duplex"
   ALLOW_TCP="" ALLOW_UDP=""
   [ -z "$ALLOW_SET" ] || split_ports "$ALLOW_PORTS" || die "--allow-port: ports from 1 to 65535, such as 22 or 22,8443/tcp,5353/udp"
 }
@@ -109,6 +115,9 @@ setup() {
   for c in virsh qemu-img passt waypipe xorriso xorrisofs ssh scp curl gpgv gpg ip; do
     command -v "$c" >/dev/null || die "missing $c. Install: sudo dnf install libvirt-client libvirt-daemon-kvm qemu-kvm qemu-img passt waypipe xorriso openssh-clients curl gnupg2 iproute"
   done
+  if [ "${AUDIO:-off}" != off ] && ! compgen -G '/usr/lib64/qemu*/audio-pipewire.so' >/dev/null; then
+    echo "WARNING: --audio needs qemu's PipeWire module, which was not found. If the VM does not start: sudo dnf install qemu-audio-pipewire" >&2
+  fi
   if [ "$ISOLATE" = 1 ] || { [ -z "$ISOLATE" ] && is_isolated; }; then
     for c in pasta nft unshare nsenter flock setsid; do
       command -v "$c" >/dev/null || die "--isolate: missing $c. Install: sudo dnf install passt nftables util-linux"
@@ -218,7 +227,7 @@ fetch_fedora_cloud() {
   IMAGE="$DIR/$img"; DOWNLOADED=1
 }
 
-domain_xml() {  # $1 = extra <os> lines, $2 = extra devices
+domain_xml() {  # $1 = extra <os> lines, $2 = extra devices, $3 = non-empty: no sound card (the installer)
   cat <<EOF
 <domain type='kvm'$(is_isolated && echo " xmlns:qemu='$QEMU_NS'")>
   <name>$NAME</name>
@@ -233,6 +242,7 @@ domain_xml() {  # $1 = extra <os> lines, $2 = extra devices
     <disk type='file' device='disk'><driver name='qemu' type='qcow2' discard='unmap'/><source file='$DIR/disk.qcow2'/><target dev='vda' bus='virtio'/></disk>
     $2
 $(is_isolated || nic_xml "")
+$([ -n "${3:-}" ] || audio_xml "$(audio_mode)")
     <serial type='pty'/><console type='pty'/>
     <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>
     <memballoon model='virtio'/>
@@ -336,7 +346,7 @@ EOF
   qemu-img create -q -f qcow2 "$DIR/disk.qcow2" "$DISK"
   local cds="<disk type='file' device='cdrom'><driver name='qemu' type='raw'/><source file='$IMAGE'/><target dev='sda' bus='sata'/><readonly/></disk>
     <disk type='file' device='cdrom'><driver name='qemu' type='raw'/><source file='$DIR/oemdrv.iso'/><target dev='sdb' bus='sata'/><readonly/></disk>"
-  domain_xml "<kernel>$DIR/vmlinuz</kernel><initrd>$DIR/initrd.img</initrd><cmdline>inst.stage2=hd:LABEL=$lesc inst.ks=hd:LABEL=OEMDRV:/ks.cfg inst.text console=ttyS0</cmdline>" "$cds" > "$DIR/install.xml"
+  domain_xml "<kernel>$DIR/vmlinuz</kernel><initrd>$DIR/initrd.img</initrd><cmdline>inst.stage2=hd:LABEL=$lesc inst.ks=hd:LABEL=OEMDRV:/ks.cfg inst.text console=ttyS0</cmdline>" "$cds" noaudio > "$DIR/install.xml"
   net_up
   virsh create "$DIR/install.xml" >/dev/null       # transient: gone after the installer powers off
   local t=0; while virsh domstate "$NAME" >/dev/null 2>&1; do sleep 15; t=$((t+15)); [ $t -lt 3600 ] || die "installer did not finish within an hour (virsh console $NAME)"; done
@@ -929,6 +939,89 @@ EOF
   redefine_net "$want" "$mac"
 }
 
+# ---------- sound (--audio) ----------
+# The VM gets a sound card of its own, and qemu, which runs as this user, plays and records
+# through this desktop's PipeWire like any other program. The desktop decides where the sound
+# goes (speakers, a Bluetooth headset) and shows the VM as one stream in its mixer. No device of
+# the desktop is handed to the VM, and the VM never talks to the desktop's sound server itself.
+# The mode is part of the VM's definition on this desktop, where the guest can't change it:
+#   out     a card with a playback codec only: the VM has nothing to record from
+#   duplex  playback and recording: the VM hears what this desktop's microphone hears
+# $DIR/audio holds the mode of a VM that has sound; no file means off.
+is_audio_mode() { [[ $1 == off || $1 == out || $1 == duplex ]]; }
+audio_mode() {
+  local m=""; [ ! -f "${DIR:-/nonexistent}/audio" ] || m=$(head -c 16 "$DIR/audio")
+  if [ "$m" = out ] || [ "$m" = duplex ]; then echo "$m"; else echo off; fi
+}
+# audio_runtime_dir: where this desktop's PipeWire listens. The path goes into the VM's definition.
+audio_runtime_dir() {
+  local d="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  [[ $d =~ ^/[A-Za-z0-9._/-]+$ ]] || die "--audio: unexpected runtime folder: $d"
+  echo "$d"
+}
+# audio_xml MODE: the sound card and its connection to PipeWire; nothing for off.
+audio_xml() {
+  local codec=output rd
+  case "$1" in out) ;; duplex) codec=duplex;; *) return 0;; esac
+  rd=$(audio_runtime_dir) || exit 1
+  echo "    <sound model='ich9'><codec type='$codec'/><audio id='1'/></sound>"
+  echo "    <audio id='1' type='pipewire' runtimeDir='$rd'><input streamName='vm-browser $NAME'/><output streamName='vm-browser $NAME'/></audio>"
+}
+# strip_audio_xml < definition: the definition without sound cards and audio backends, as
+# libvirt prints them (one element per line, or an opening and a closing line).
+strip_audio_xml() {
+  sed -e '/^ *<sound .*\/>$/d' -e '/^ *<sound .*[^/]>$/,/^ *<\/sound>$/d' \
+      -e '/^ *<audio .*\/>$/d' -e '/^ *<audio .*[^/]>$/,/^ *<\/audio>$/d'
+}
+# switch_audio: applies --audio to an existing VM. The VM is shut down for it, so no browser
+# may be open.
+switch_audio() {
+  local cur want xml t=0
+  cur=$(audio_mode); want=${AUDIO:-$cur}
+  [ "$cur" != "$want" ] || return 0
+  [ "$want" = off ] || audio_runtime_dir >/dev/null
+  run_dir
+  if open_sessions; then die "VM $NAME has a browser open. Close its browsers and run this again"; fi
+  log "Sound for VM $NAME: $want"
+  if [ "$(virsh domstate "$NAME")" != "shut off" ]; then
+    virsh shutdown "$NAME" >/dev/null
+    until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
+      sleep 2; t=$((t+2)); [ $t -lt 300 ] || die "VM $NAME did not shut down; its sound setting is unchanged"
+    done
+  fi
+  net_down
+  virsh managedsave-remove "$NAME" >/dev/null 2>&1 || true
+  xml=$(virsh dumpxml --inactive "$NAME") || die "could not read the definition of VM $NAME"
+  [[ $xml == "<domain type='kvm'"* && $xml == *"  </devices>"* && $xml == *"</domain>" ]] || die "unexpected definition of VM $NAME"
+  [ "$cur" != off ] || ! grep -q '<sound' <<< "$xml" || die "VM $NAME has a sound card vm-browser didn't make; not changing it"
+  xml=$(strip_audio_xml <<< "$xml")
+  if [ "$want" != off ]; then xml=${xml/'  </devices>'/"$(audio_xml "$want")"$'\n  </devices>'}; fi
+  printf '%s\n' "$xml" > "$DIR/domain.xml"
+  virsh define "$DIR/domain.xml" >/dev/null || die "could not change the sound card of VM $NAME"
+  if [ "$want" = off ]; then rm -f "$DIR/audio"; else echo "$want" > "$DIR/audio"; fi
+}
+# setup_audio: what the guest needs to use the card. The sound drivers are in kernel-modules,
+# which minimal installs and cloud images leave out. PipeWire runs for the browser account, with
+# its PulseAudio interface, which is what the browsers use. That account's logins come over SSH
+# and have no seat, so it gets the sound devices through the audio group.
+setup_audio() {
+  [ "$(audio_mode)" != off ] || return 0
+  local rc=0
+  vmsh <<'EOF' || rc=$?
+set -e
+rpm -q pipewire pipewire-pulseaudio wireplumber >/dev/null 2>&1 || dnf -y -q install pipewire pipewire-pulseaudio wireplumber
+id -nG browser | tr ' ' '\n' | grep -qx audio || usermod -aG audio browser
+if ! modinfo snd_hda_intel >/dev/null 2>&1; then
+  # The running kernel's modules, if the repositories still have them; otherwise the newest
+  # kernel with its modules, and a restart into it (exit code 42).
+  dnf -y -q install kernel-modules "kernel-modules-$(uname -r)" 2>/dev/null || { dnf -y -q install kernel-core kernel-modules; exit 42; }
+  modinfo snd_hda_intel >/dev/null 2>&1 || exit 42
+fi
+modprobe snd_hda_intel
+EOF
+  case $rc in 0) ;; 42) log "Restarting the VM into a kernel with sound drivers"; reboot_vm;; *) die "could not set up sound in VM $NAME";; esac
+}
+
 # ---------- browsers ----------
 # All browsers in a VM run as the same "browser" user, so one that is compromised can read the
 # others' profiles, cookies and sessions. Warn when a work browser (Prisma Access Browser) and
@@ -1258,12 +1351,14 @@ main() {
     [ ! -f "$DIR/disk.qcow2" ] && [ ! -f "$DIR/base.qcow2" ] || die "$DIR has a disk but no VM; remove that folder first"
     WANT_DISPOSABLE=${DISPOSABLE:-0}
     if [ "$ISOLATE" = 1 ]; then write_isolation "$(random_mac)"; fi
+    if [ "${AUDIO:-off}" != off ]; then audio_runtime_dir >/dev/null; echo "$AUDIO" > "$DIR/audio"; fi
     create_vm
     if [ "$WANT_DISPOSABLE" = 1 ]; then new_maintenance; fi
   else
     if [ -n "$DISPOSABLE" ]; then WANT_DISPOSABLE=$DISPOSABLE; elif is_disposable; then WANT_DISPOSABLE=1; else WANT_DISPOSABLE=0; fi
     begin_maintenance
     switch_isolation
+    switch_audio
   fi
   if [ "$(virsh domstate "$NAME")" != running ]; then net_up; virsh start "$NAME" >/dev/null; fi
   load_port; wait_vm
@@ -1272,6 +1367,7 @@ main() {
   ensure_guest_packages
   setup_netguard
   setup_clock
+  setup_audio
   setup_updates
   warn_mixing
   local made=() have=() p
@@ -1287,6 +1383,7 @@ main() {
   done
   local used; used=$(vm 'df -h / | tail -1' | awk '{print $3" used of "$2}' | clean_text)
   end_maintenance
+  [ "$(audio_mode)" = off ] || echo "Sound: $(audio_mode) (through this desktop's PipeWire, as the stream 'vm-browser $NAME')"
   if is_disposable; then
     log "Done. VM $NAME is disposable and shut off: each session starts from its installed system ($used; file $(du -h "$DIR/base.qcow2" | cut -f1))"
   else
