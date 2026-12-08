@@ -2,6 +2,16 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Finding the camera (`--camera auto`), tested 2026-12-08
+
+| Scenario | How | Result |
+|---|---|---|
+| One camera: a Logitech C922 on a Fedora 45 desktop, held by a running VM at the time (so the desktop had no video nodes for it) | the script's detection run on the real desktop | found, with its name and ID `046d:085c` |
+| No camera; one camera next to other USB devices; three cameras on two buses (first by bus and port, the others listed); the same pick whatever the listing order; an ID shared by two devices left out and reported; every camera sharing its ID; a hostile device name; name and ID shown before the udev rule | faked USB device trees in `tests/run.sh` (11 checks) | pass |
+| `--camera auto` on a VM, on a machine with no camera: the run stops and the VM is unchanged | `tests/e2e.sh` on GitHub's runner | pass |
+
+Not tested: a VM made or switched with `--camera auto` on a desktop that has a camera (the pick was run there, the VM steps after it are those of `--camera ID`), and a real desktop with several cameras.
+
 ## Camera (`--camera`), tested 2026-12-07
 
 On a Fedora 45 desktop (QEMU 11.1, libvirt 12.6, SELinux enforcing) with a Logitech C922 (USB ID `046d:085c`) behind two USB hubs, after the udev rule the script prints:

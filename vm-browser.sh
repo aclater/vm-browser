@@ -44,12 +44,14 @@ Options:
                        off (the default), out (playback only: the VM has no way to
                        record) or duplex (playback and this desktop's microphone).
                        Kept for later runs. The VM must have no browser open
-  --camera ID          Hand one USB camera of this desktop to the VM while the VM runs:
-                       its USB ID as lsusb prints it, e.g. 046d:085c, or off (the
-                       default). The desktop can't use the camera meanwhile, and a
-                       microphone built into the camera goes with it. Needs a udev rule
-                       on this desktop, which the script prints. Kept for later runs.
-                       The VM must have no browser open
+  --camera auto|ID     Hand one USB camera of this desktop to the VM while the VM runs.
+                       auto finds the camera itself (with several, the first by USB
+                       port, and it says which); or give the USB ID as lsusb prints it,
+                       e.g. 046d:085c; off (the default) takes it away. The desktop
+                       can't use the camera meanwhile, and a microphone built into
+                       the camera goes with it. Needs a udev rule on this desktop,
+                       which the script prints. Kept for later runs. The VM must have
+                       no browser open
   --update             Install the guest's updates now (for a disposable VM: into its
                        installed system). Needs no browser
   -h, --help
@@ -92,7 +94,7 @@ check_options() {
   [ -z "$ALLOW_SET" ] || [ "$ISOLATE" != 0 ] || die "--allow-port works only with --isolate"
   [ "$ISOLATE" != 1 ] || [ "$LAN" = 0 ] || die "--isolate and --lan exclude each other; name single ports with --allow-port"
   [ -z "$AUDIO_SET" ] || is_audio_mode "$AUDIO" || die "--audio: off, out or duplex"
-  [ -z "$CAMERA_SET" ] || [ "$CAMERA" = off ] || is_usb_id "$CAMERA" || die "--camera: a USB ID as lsusb prints it (for example 046d:085c), or off"
+  [ -z "$CAMERA_SET" ] || [ "$CAMERA" = off ] || [ "$CAMERA" = auto ] || is_usb_id "$CAMERA" || die "--camera: auto, a USB ID as lsusb prints it (for example 046d:085c), or off"
   ALLOW_TCP="" ALLOW_UDP=""
   [ -z "$ALLOW_SET" ] || split_ports "$ALLOW_PORTS" || die "--allow-port: ports from 1 to 65535, such as 22 or 22,8443/tcp,5353/udp"
 }
@@ -1075,6 +1077,49 @@ camera_nodes() {
     printf '%s/%03d/%03d\n' "$VMB_DEV_USB" "$((10#$bus))" "$((10#$dev))"
   done
 }
+# usb_cameras: the plugged-in USB devices that are cameras (they have an interface of the USB
+# video class), one "ID NAME" line each, in the order of their place on the bus (bus number,
+# then the ports down to the device), which stays the same from run to run while the cameras
+# stay plugged where they are. USB devices are counted, not video nodes: a camera has several
+# of those, and none while a VM has it. The name is the device's own text: cleaned before use.
+usb_cameras() {
+  local i d id name seen=" "
+  while IFS= read -r i; do
+    d=${i%:*}
+    [[ $seen != *" $d "* ]] || continue
+    seen+="$d "
+    [ -f "$d/idVendor" ] && [ -f "$d/idProduct" ] || continue
+    id="$(head -c 4 "$d/idVendor"):$(head -c 4 "$d/idProduct")"
+    is_usb_id "$id" || continue
+    name=""; [ ! -f "$d/product" ] || name=$(head -c 200 "$d/product" | clean_text | LC_ALL=C tr -cd 'A-Za-z0-9 ._()+-')
+    echo "$id ${name:-camera}"
+  done < <(for i in "$VMB_SYS_USB"/*:*; do
+             [ -f "$i/bInterfaceClass" ] && [ "$(head -c 2 "$i/bInterfaceClass")" = 0e ] && echo "$i"
+           done | LC_ALL=C sort -V)
+}
+# pick_camera: --camera auto. Sets CAMERA to the ID of the first camera that is the only
+# plugged-in device with its ID, and says which camera that is before anything asks for rights
+# to it. The ID is what the VM keeps, so it does not change cameras when another is plugged in.
+pick_camera() {
+  local cams=() c id n picked="" pname="" others=() shared=()
+  mapfile -t cams < <(usb_cameras)
+  [ ${#cams[@]} -gt 0 ] || die "--camera auto: no USB camera found on this desktop. Plug one in, or name it by its USB ID (lsusb)"
+  for c in "${cams[@]}"; do
+    id=${c%% *}
+    n=$(camera_nodes "$id" | wc -l)
+    if [ "$n" -gt 1 ]; then [[ " ${shared[*]} " == *" $id "* ]] || shared+=("$id")
+    elif [ -z "$picked" ]; then picked=$id pname=${c#* }
+    else others+=("${c#* } ($id)"); fi
+  done
+  [ ${#shared[@]} -eq 0 ] || echo "NOTE: left out, because several plugged-in devices have the same ID: ${shared[*]}" >&2
+  [ -n "$picked" ] || die "--camera auto: every camera found shares its ID with another plugged-in device; a VM can take a camera only if it is the one device with its ID"
+  echo "Camera found: $pname ($picked)"
+  if [ ${#others[@]} -gt 0 ]; then
+    echo "It is the first of $(( ${#others[@]} + 1 )) by USB port. For another, use --camera with its ID:"
+    printf '  %s\n' "${others[@]}"
+  fi
+  CAMERA=$picked
+}
 # check_camera ID: stops if this user can't hand the camera over. A VM with a camera it may not
 # open does not start, and neither does one that finds two devices with the camera's ID.
 check_camera() {
@@ -1451,6 +1496,7 @@ EOF
 main() {
   parse_args "$@"
   setup
+  [ "$CAMERA" != auto ] || pick_camera
   if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
     [ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || die "VM $NAME doesn't exist yet; name a browser or --rpm to create it"
     [ ! -f "$DIR/disk.qcow2" ] && [ ! -f "$DIR/base.qcow2" ] || die "$DIR has a disk but no VM; remove that folder first"
