@@ -293,6 +293,13 @@ pass "--camera: a VM whose camera is unplugged starts without it; the guest has 
 ./vm-browser.sh --name "$NAME" --camera off >/dev/null || fail "the run with --camera off failed"
 { [ ! -e "$D/camera" ] && ! virsh dumpxml --inactive "$NAME" | grep -q '<hostdev'; } || fail "--camera off left the VM a device of the desktop"
 pass "--camera off: the device is gone from the definition"
+# --camera auto on a machine without a camera: the run stops before it changes the VM.
+if ! grep -qsx 0e /sys/bus/usb/devices/*:*/bInterfaceClass; then
+  ./vm-browser.sh --name "$NAME" --camera auto > "$XDG_RUNTIME_DIR/camera.log" 2>&1 && fail "--camera auto succeeded on a machine without a camera"
+  grep -q "no USB camera found" "$XDG_RUNTIME_DIR/camera.log" || { tail -5 "$XDG_RUNTIME_DIR/camera.log" >&2; fail "--camera auto: no message that there is no camera"; }
+  { [ ! -e "$D/camera" ] && ! virsh dumpxml --inactive "$NAME" | grep -q '<hostdev'; } || fail "--camera auto without a camera changed the VM"
+  pass "--camera auto: without a camera the run stops and the VM is unchanged"
+fi
 
 # --isolate: the limits are enforced on the desktop, outside the VM. Root in the guest removes
 # the guard inside the VM, as a compromise would, and still reaches neither the desktop's

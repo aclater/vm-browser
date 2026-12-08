@@ -59,3 +59,35 @@ check "a guest that needs a newer kernel for its camera driver is restarted" \
   bash -c 'source ./vm-browser.sh; cam_env 046d:085c; vmsh() { cat >/dev/null; return 42; }; reboot_vm() { echo rebooted; }; setup_camera | grep -qx rebooted'
 fails "a failed camera setup in the guest stops the run" \
   bash -c 'source ./vm-browser.sh; cam_env 046d:085c; vmsh() { cat >/dev/null; return 1; }; setup_camera'
+
+# --camera auto (#42). cam_usb NAME VENDOR PRODUCT BUS DEV CLASS [PRODUCT-TEXT]: a plugged-in USB
+# device this user may hand over, with one interface of that USB class (0e is video).
+cam_usb() {
+  cam_plug "$1" "$2" "$3" "$4" "$5" 600; mkdir -p "$VMB_SYS_USB/$1:1.0"; echo "$6" > "$VMB_SYS_USB/$1:1.0/bInterfaceClass"
+  [ -z "${7:-}" ] || printf '%s\n' "$7" > "$VMB_SYS_USB/$1/product"
+  if [ "$6" = 0e ]; then mkdir -p "$VMB_SYS_USB/$1:1.1"; echo 0e > "$VMB_SYS_USB/$1:1.1/bInterfaceClass"; fi   # cameras have two video interfaces
+}
+export -f cam_usb
+check "--camera auto is parsed, and is enough for an existing VM" bash -c 'source ./vm-browser.sh; parse_args --camera auto; [ "$CAMERA" = auto ]'
+fails "auto: no camera on the desktop stops the run" \
+  bash -c 'source ./vm-browser.sh; cam_env; cam_usb 1-1 046d c53d 1 30 03 Keyboard; pick_camera 2>/dev/null'
+check "auto: the message for no camera says what to do" \
+  bash -c 'source ./vm-browser.sh; cam_env; out=$( (pick_camera) 2>&1) && exit 1; grep -q "no USB camera found" <<< "$out" && grep -q lsusb <<< "$out"'
+check "auto: one camera is used, by its ID, with its name; its two video interfaces count once; other devices are ignored" \
+  bash -c 'source ./vm-browser.sh; cam_env; cam_usb 1-1 046d c53d 1 30 03 Keyboard; cam_usb 3-2.1 046d 085c 3 12 0e "C922 Pro Stream Webcam"; [ "$(usb_cameras)" = "046d:085c C922 Pro Stream Webcam" ] && out=$(pick_camera; echo "CAMERA=$CAMERA") && grep -qx "Camera found: C922 Pro Stream Webcam (046d:085c)" <<< "$out" && grep -qx "CAMERA=046d:085c" <<< "$out" && ! grep -q "first of" <<< "$out"'
+check "auto: with several cameras the first by bus and port is used, and the others are listed with how to choose them" \
+  bash -c 'source ./vm-browser.sh; cam_env; cam_usb 3-10 1111 000a 3 20 0e Ten; cam_usb 3-2.1 2222 000b 3 12 0e Two; cam_usb 1-4 3333 000c 1 9 0e Built-in; out=$(pick_camera; echo "CAMERA=$CAMERA") && grep -qx "CAMERA=3333:000c" <<< "$out" && grep -q "first of 3 by USB port" <<< "$out" && grep -q -- "--camera with its ID" <<< "$out" && [ "$(grep "^  " <<< "$out")" = "$(printf "  Two (2222:000b)\n  Ten (1111:000a)")" ]'
+check "auto: the same camera is picked whatever order the desktop lists them in" \
+  bash -c 'source ./vm-browser.sh; cam_env; cam_usb 3-2.1 2222 000b 3 12 0e Two; cam_usb 3-10 1111 000a 3 20 0e Ten; a=$(pick_camera); a=$(sed -n 1p <<< "$a"); cam_env; cam_usb 3-10 1111 000a 3 20 0e Ten; cam_usb 3-2.1 2222 000b 3 12 0e Two; b=$(pick_camera); b=$(sed -n 1p <<< "$b"); [ "$a" = "$b" ] && [ "$a" = "Camera found: Two (2222:000b)" ]'
+check "auto: an ID that two plugged-in devices share is left out and reported; the next camera is used" \
+  bash -c 'source ./vm-browser.sh; cam_env; cam_usb 1-1 1111 000a 1 5 0e Twin; cam_usb 1-2 1111 000a 1 6 0e Twin; cam_usb 3-2 2222 000b 3 12 0e Single; out=$(pick_camera 2>&1; echo "CAMERA=$CAMERA") && grep -qx "CAMERA=2222:000b" <<< "$out" && grep -q "left out.*1111:000a" <<< "$out" && ! grep -q "first of" <<< "$out"'
+check "auto: when every camera shares its ID the run stops and says why" \
+  bash -c 'source ./vm-browser.sh; cam_env; cam_usb 1-1 1111 000a 1 5 0e Twin; cam_usb 1-2 1111 000a 1 6 0e Twin; out=$( (pick_camera) 2>&1) && exit 1; grep -q "shares its ID" <<< "$out"'
+check "auto: a camera's own name is cleaned before it is shown, and an ID that is not one is left out" \
+  bash -c 'source ./vm-browser.sh; cam_env; cam_usb 1-1 2222 000b 1 5 0e "$(printf "Cam\033[31m\$(id)\x60x\x60;<a>\nmore")"; cam_usb 1-2 "../x" 000c 1 6 0e Bad; out=$(usb_cameras) && [ "$out" = "2222:000b Cam31m(id)xamore" ]'
+if [ "$(id -u)" != 0 ]; then
+  check "auto: the camera's name and ID are shown before the udev rule for it" \
+    bash -c 'source ./vm-browser.sh; cam_env; cam_usb 3-2 046d 085c 3 12 0e "C922 Pro Stream Webcam"; chmod 400 "$VMB_DEV_USB/003/012"; out=$( (pick_camera; check_camera "$CAMERA") 2>&1) && exit 1; [ "$(grep -n "Camera found: C922 Pro Stream Webcam (046d:085c)" <<< "$out" | cut -d: -f1)" -lt "$(grep -n uaccess <<< "$out" | cut -d: -f1)" ]'
+fi
+check "auto: the VM keeps the ID that was found, not the word auto" \
+  bash -c 'source ./vm-browser.sh; grep -q "\[ \"\$CAMERA\" != auto \] || pick_camera" vm-browser.sh && cam_env; cam_usb 3-2 046d 085c 3 12 0e Cam; pick_camera >/dev/null; is_usb_id "$CAMERA"'
