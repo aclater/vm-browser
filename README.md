@@ -46,6 +46,7 @@ You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 4 GB of free mem
 | Let the VM reach your local network | `--lan` under [Options](#options) |
 | Enforce the network limits outside the VM | [Isolated VMs](#isolated-vms) |
 | Hear the VM's browsers, or use a microphone in them | [Sound](#sound) |
+| Use a camera in the VM's browsers | [Camera](#camera) |
 | Remove a VM | [Daily use](#daily-use) |
 
 ## Usage
@@ -100,6 +101,7 @@ The script registers the VM with the key.
 | `--disposable` | off | Start every session from the installed system and discard the session's changes when the VM stops (see [Disposable VMs](#disposable-vms)). Stays on for later runs |
 | `--persistent` | on | Keep the VM's disk between sessions again |
 | `--audio off\|out\|duplex` | `off` | Sound for the VM's browsers through your desktop's PipeWire: playback only, or playback and microphone (see [Sound](#sound)). Stays for later runs |
+| `--camera ID\|off` | `off` | Hand one USB camera of your desktop to the VM while it runs, by its USB ID such as `046d:085c` (see [Camera](#camera)). Stays for later runs |
 | `--update` | — | Install the guest's updates now. Needs no browser |
 
 ## Daily use
@@ -207,6 +209,25 @@ It needs one more package on the desktop: `sudo dnf install -y qemu-audio-pipewi
 - **Bluetooth headsets** play in their music profile while nothing in the VM records. When something in a `duplex` VM records, the desktop changes the headset to its call profile, as it does for any program, and back shortly after the recording ends.
 - **In the VM** the script installs PipeWire, its PulseAudio interface, the kernel's sound drivers (`kernel-modules`) and adds the browser account to the `audio` group.
 
+## Camera
+
+A VM has no camera by default. `--camera` hands it one USB camera of your desktop, as a USB device, for as long as the VM runs. Launchers shut the VM down when its last browser closes, so your desktop has the camera back whenever no browser of that VM is open.
+
+```bash
+lsusb                                              # find the camera's ID, e.g. 046d:085c
+./vm-browser.sh --name work --camera 046d:085c     # give the VM "work" that camera
+./vm-browser.sh --name work --camera off           # take it away again
+```
+
+- **One-time rule on your desktop:** the VM opens the camera's raw USB node, which belongs to root. A udev rule gives it to whoever is logged in at the desktop, for that camera model only. The script prints the two commands (they need `sudo`) and stops until they have been run; it never runs `sudo` itself.
+- **Your desktop can't use the camera** while the VM has it, and neither can another VM.
+- **A microphone built into the camera goes with it,** whatever `--audio` says: it is part of the same USB device. Anything in the VM, a compromised browser included, can use the camera and that microphone while the VM runs. The camera's own light still shows when it records, if it has one.
+- **Unplugged camera:** the VM starts without it. Plug it in before you open the VM's first browser.
+- **Two devices with the same ID** plugged in at once: the VM does not start. A VM can take a camera only if it is the one device with its ID.
+- **Frame rate:** video passes through the VM's emulated USB controller. A Logitech C922 gave about 15 frames a second at 720p and 1080p, half of what it gives the desktop. That was fine in a video call.
+- **Switching** the camera on an existing VM shuts it down and starts it again, so close its browsers first.
+- **In the VM** the script adds the browser account to the `video` group and installs the kernel's camera driver (`kernel-modules`) if it is missing.
+
 ## Notes and limitations
 
 - **Windows and the clipboard:** the browser's windows reach your desktop through waypipe, as an ordinary Wayland client. While one of them has focus it can read your clipboard, including a password you've just copied, and it can draw any window, so a compromised browser could imitate a login or system dialog. Launchers ask for a security context (`waypipe --secctx vm-browser.<vm>`), so compositors that support it, such as Sway and Hyprland, can identify these windows and withhold privileged protocols: screen capture, virtual keyboards and clipboard managers. Each launch first checks, on your desktop and without asking the VM, whether the compositor offers the protocol. GNOME (checked on GNOME 51) doesn't, so launchers there run without it. RHEL's waypipe (0.8) has no `--secctx` at all, so on RHEL launchers always run without it. GNOME doesn't give those privileged protocols to ordinary windows either, which leaves the clipboard and look-alike windows.
@@ -220,7 +241,7 @@ It needs one more package on the desktop: `sudo dnf install -y qemu-audio-pipewi
 
 ## Testing
 
-Every pull request that changes the script runs ShellCheck, 284 unit checks that need no VM, and an end-to-end test that builds a real Fedora VM on GitHub's runner. [TESTING.md](TESTING.md) lists what was tested on a desktop and on the runner, with dates and results.
+Every pull request that changes the script runs ShellCheck, 313 unit checks that need no VM, and an end-to-end test that builds a real Fedora VM on GitHub's runner. [TESTING.md](TESTING.md) lists what was tested on a desktop and on the runner, with dates and results.
 
 ## Security and contributing
 

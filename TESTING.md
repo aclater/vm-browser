@@ -2,6 +2,25 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Camera (`--camera`), tested 2026-12-07
+
+On a Fedora 45 desktop (QEMU 11.1, libvirt 12.6, SELinux enforcing) with a Logitech C922 (USB ID `046d:085c`) behind two USB hubs, after the udev rule the script prints:
+
+| Scenario | Result |
+|---|---|
+| Before the rule: the camera's USB node is root's, and its video nodes are the user's | as expected |
+| A new Fedora 44 VM created with `--camera 046d:085c firefox`: the desktop loses the camera, the guest has it as a video device and a USB sound card, and the browser account is in the `video` group | pass |
+| The browser account captures MJPEG from it in the guest for 6 s: 1280x720 at 15.0 frames a second, 1920x1080 at 14.8, no damaged frames, longest gap 68 ms (the camera was asked for 30) | pass |
+| The launcher run with `--version`, twice: the VM shuts down after each and the desktop has the camera again | pass |
+| `--camera off` on that VM: the device is gone from the definition and the desktop has the camera | pass |
+| The same device attached by hand to a running RHEL 10.3 VM not made by this script: its Chromium-based browser used the camera in a video call | pass |
+
+The first run of the new-VM scenario failed: the guest got its camera driver after the camera was already attached and did not load it. The setup now has udev look at the USB devices again; the result above is from a second new VM with that fix.
+
+`tests/e2e.sh` on GitHub's runner has no camera: it covers a VM given a camera that is not plugged in (it starts, the guest has the driver and the group) and `--camera off`. `tests/run.sh` has 29 unit checks for the option, the VM definition, the check of the USB node and the guest setup.
+
+Not tested: a browser using the camera in a VM made by the script, the camera's microphone, a camera plugged in while the VM runs, two cameras with one ID, other cameras, `--camera` run by the script on a RHEL guest, RHEL desktops, and disposable or isolated VMs with a camera.
+
 ## Sound (`--audio`), tested 2026-12-07
 
 `tests/e2e.sh` on GitHub's runner, in a Fedora 44 container (libvirt user session, no root), with a Fedora 44 guest from the cloud image. The "desktop" is a PipeWire the test starts itself, with WirePlumber and one sink that discards what it gets; there is no sound hardware.

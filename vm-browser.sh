@@ -44,6 +44,12 @@ Options:
                        off (the default), out (playback only: the VM has no way to
                        record) or duplex (playback and this desktop's microphone).
                        Kept for later runs. The VM must have no browser open
+  --camera ID          Hand one USB camera of this desktop to the VM while the VM runs:
+                       its USB ID as lsusb prints it, e.g. 046d:085c, or off (the
+                       default). The desktop can't use the camera meanwhile, and a
+                       microphone built into the camera goes with it. Needs a udev rule
+                       on this desktop, which the script prints. Kept for later runs.
+                       The VM must have no browser open
   --update             Install the guest's updates now (for a disposable VM: into its
                        installed system). Needs no browser
   -h, --help
@@ -51,7 +57,7 @@ EOF
 }
 
 OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=4 CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 ISOLATE="" ALLOW_PORTS="" ALLOW_SET="" AUDIO=""
-BROWSERS=() RPMS=() AUDIO_SET=""
+BROWSERS=() RPMS=() AUDIO_SET="" CAMERA="" CAMERA_SET=""
 parse_args() {
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -62,6 +68,7 @@ while [ $# -gt 0 ]; do
     --isolate) ISOLATE=1; shift;; --no-isolate) ISOLATE=0; shift;;
     --allow-port) ALLOW_PORTS+="${ALLOW_PORTS:+,}${2:-}"; ALLOW_SET=1; shift 2;;
     --audio) AUDIO=${2:-}; AUDIO_SET=1; shift 2;;
+    --camera) CAMERA=${2:-}; CAMERA_SET=1; shift 2;;
     --disposable) DISPOSABLE=1; shift;; --persistent) DISPOSABLE=0; shift;; --update) UPDATE=1; shift;;
     chrome|chromium|brave|firefox|prisma) BROWSERS+=("$1"); shift;;
     *) echo "Unknown argument: $1"; usage; exit 1;;
@@ -69,8 +76,8 @@ while [ $# -gt 0 ]; do
 done
 case "$OS" in fedora) VER=${VER:-44};; rhel) VER=${VER:-10};; *) echo "--os must be fedora or rhel"; exit 1;; esac
 NAME=${NAME:-$OS$VER-browsers}
-[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] \
-  || { echo "Choose at least one browser or --rpm (or --update, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio for an existing VM)."; usage; exit 1; }
+[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] \
+  || { echo "Choose at least one browser or --rpm (or --update, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio, --camera for an existing VM)."; usage; exit 1; }
 check_options
 }
 
@@ -85,6 +92,7 @@ check_options() {
   [ -z "$ALLOW_SET" ] || [ "$ISOLATE" != 0 ] || die "--allow-port works only with --isolate"
   [ "$ISOLATE" != 1 ] || [ "$LAN" = 0 ] || die "--isolate and --lan exclude each other; name single ports with --allow-port"
   [ -z "$AUDIO_SET" ] || is_audio_mode "$AUDIO" || die "--audio: off, out or duplex"
+  [ -z "$CAMERA_SET" ] || [ "$CAMERA" = off ] || is_usb_id "$CAMERA" || die "--camera: a USB ID as lsusb prints it (for example 046d:085c), or off"
   ALLOW_TCP="" ALLOW_UDP=""
   [ -z "$ALLOW_SET" ] || split_ports "$ALLOW_PORTS" || die "--allow-port: ports from 1 to 65535, such as 22 or 22,8443/tcp,5353/udp"
 }
@@ -243,6 +251,7 @@ domain_xml() {  # $1 = extra <os> lines, $2 = extra devices, $3 = non-empty: no 
     $2
 $(is_isolated || nic_xml "")
 $([ -n "${3:-}" ] || audio_xml "$(audio_mode)")
+$([ -n "${3:-}" ] || camera_xml "$(camera_id)")
     <serial type='pty'/><console type='pty'/>
     <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>
     <memballoon model='virtio'/>
@@ -973,26 +982,32 @@ strip_audio_xml() {
   sed -e '/^ *<sound .*\/>$/d' -e '/^ *<sound .*[^/]>$/,/^ *<\/sound>$/d' \
       -e '/^ *<audio .*\/>$/d' -e '/^ *<audio .*[^/]>$/,/^ *<\/audio>$/d'
 }
-# switch_audio: applies --audio to an existing VM. The VM is shut down for it, so no browser
-# may be open.
-switch_audio() {
-  local cur want xml t=0
-  cur=$(audio_mode); want=${AUDIO:-$cur}
-  [ "$cur" != "$want" ] || return 0
-  [ "$want" = off ] || audio_runtime_dir >/dev/null
-  run_dir
-  if open_sessions; then die "VM $NAME has a browser open. Close its browsers and run this again"; fi
-  log "Sound for VM $NAME: $want"
+# stopped_definition WHAT: shuts the VM down and prints its stored definition, for a change to it.
+stopped_definition() {
+  local xml t=0
   if [ "$(virsh domstate "$NAME")" != "shut off" ]; then
     virsh shutdown "$NAME" >/dev/null
     until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
-      sleep 2; t=$((t+2)); [ $t -lt 300 ] || die "VM $NAME did not shut down; its sound setting is unchanged"
+      sleep 2; t=$((t+2)); [ $t -lt 300 ] || die "VM $NAME did not shut down; its $1 is unchanged"
     done
   fi
   net_down
   virsh managedsave-remove "$NAME" >/dev/null 2>&1 || true
   xml=$(virsh dumpxml --inactive "$NAME") || die "could not read the definition of VM $NAME"
   [[ $xml == "<domain type='kvm'"* && $xml == *"  </devices>"* && $xml == *"</domain>" ]] || die "unexpected definition of VM $NAME"
+  printf '%s\n' "$xml"
+}
+# switch_audio: applies --audio to an existing VM. The VM is shut down for it, so no browser
+# may be open.
+switch_audio() {
+  local cur want xml
+  cur=$(audio_mode); want=${AUDIO:-$cur}
+  [ "$cur" != "$want" ] || return 0
+  [ "$want" = off ] || audio_runtime_dir >/dev/null
+  run_dir
+  if open_sessions; then die "VM $NAME has a browser open. Close its browsers and run this again"; fi
+  log "Sound for VM $NAME: $want"
+  xml=$(stopped_definition "sound setting") || exit 1
   [ "$cur" != off ] || ! grep -q '<sound' <<< "$xml" || die "VM $NAME has a sound card vm-browser didn't make; not changing it"
   xml=$(strip_audio_xml <<< "$xml")
   if [ "$want" != off ]; then xml=${xml/'  </devices>'/"$(audio_xml "$want")"$'\n  </devices>'}; fi
@@ -1020,6 +1035,96 @@ fi
 modprobe snd_hda_intel
 EOF
   case $rc in 0) ;; 42) log "Restarting the VM into a kernel with sound drivers"; reboot_vm;; *) die "could not set up sound in VM $NAME";; esac
+}
+
+# ---------- camera (--camera) ----------
+# One USB camera of this desktop, named by its USB vendor and product ID, is part of the VM's
+# definition as a USB device of the host. The VM has it from start to shutdown, and launchers
+# shut the VM down when its last browser closes, so the desktop has the camera whenever no
+# browser of the VM is open. The whole USB device goes to the VM: a microphone built into the
+# camera too, whatever --audio says. A VM whose camera is unplugged starts without it.
+# qemu runs as this user and opens the camera's raw USB node, which belongs to root unless a
+# udev rule gives it to the logged-in user. The script prints that rule; it never runs sudo.
+# $DIR/camera holds the ID of a VM that has a camera; no file means none.
+is_usb_id() { [[ $1 =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]]; }
+camera_id() {
+  local c=""; [ ! -f "${DIR:-/nonexistent}/camera" ] || c=$(head -c 9 "$DIR/camera")
+  if is_usb_id "$c"; then echo "$c"; else echo off; fi
+}
+# camera_xml ID: the camera as a USB device of the host; nothing for off.
+camera_xml() {
+  is_usb_id "$1" || return 0
+  echo "    <hostdev mode='subsystem' type='usb' managed='no'><source startupPolicy='optional'><vendor id='0x${1%:*}'/><product id='0x${1#*:}'/></source></hostdev>"
+}
+# strip_camera_xml < definition: the definition without USB devices of the host, as libvirt
+# prints them (an opening line, the source, an address, a closing line).
+strip_camera_xml() { sed -e "/^ *<hostdev .*type='usb'.*[^/]>\$/,/^ *<\/hostdev>\$/d"; }
+camera_rule() { # ID
+  echo "  echo 'SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"${1%:*}\", ATTR{idProduct}==\"${1#*:}\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/70-vm-browser-camera-${1/:/-}.rules"
+  echo "  sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb --action=change"
+}
+# camera_nodes ID: the raw USB nodes of the plugged-in devices with that ID, one per line.
+: "${VMB_SYS_USB:=/sys/bus/usb/devices}" "${VMB_DEV_USB:=/dev/bus/usb}"
+camera_nodes() {
+  local d bus dev
+  for d in "$VMB_SYS_USB"/*; do
+    [ -f "$d/idVendor" ] && [ -f "$d/idProduct" ] && [ -f "$d/busnum" ] && [ -f "$d/devnum" ] || continue
+    [ "$(head -c 4 "$d/idVendor"):$(head -c 4 "$d/idProduct")" = "$1" ] || continue
+    bus=$(head -c 8 "$d/busnum" | tr -cd 0-9); dev=$(head -c 8 "$d/devnum" | tr -cd 0-9)
+    [ -n "$bus" ] && [ -n "$dev" ] || continue
+    printf '%s/%03d/%03d\n' "$VMB_DEV_USB" "$((10#$bus))" "$((10#$dev))"
+  done
+}
+# check_camera ID: stops if this user can't hand the camera over. A VM with a camera it may not
+# open does not start, and neither does one that finds two devices with the camera's ID.
+check_camera() {
+  local nodes
+  mapfile -t nodes < <(camera_nodes "$1")
+  if [ ${#nodes[@]} -eq 0 ]; then
+    echo "NOTE: no USB device $1 is plugged in. The VM starts without a camera until one is. The camera also needs this rule, once:" >&2
+    camera_rule "$1" >&2; return 0
+  fi
+  [ ${#nodes[@]} -eq 1 ] || die "--camera: ${#nodes[@]} USB devices with the ID $1 are plugged in; a VM can take a camera only if it is the one device with its ID"
+  [ ! -w "${nodes[0]}" ] || return 0
+  echo "This desktop gives the camera's USB node (${nodes[0]}) to root only. Run this once, then run vm-browser.sh again:" >&2
+  camera_rule "$1" >&2
+  die "--camera: no access to USB device $1"
+}
+# switch_camera: applies --camera to an existing VM. The VM is shut down for it, so no browser
+# may be open.
+switch_camera() {
+  local cur want xml
+  cur=$(camera_id); want=${CAMERA:-$cur}
+  [ "$want" = off ] || check_camera "$want"
+  [ "$cur" != "$want" ] || return 0
+  run_dir
+  if open_sessions; then die "VM $NAME has a browser open. Close its browsers and run this again"; fi
+  log "Camera for VM $NAME: $want"
+  xml=$(stopped_definition "camera setting") || exit 1
+  [ "$cur" != off ] || ! grep -q '<hostdev' <<< "$xml" || die "VM $NAME has a host device vm-browser didn't give it; not changing it"
+  xml=$(strip_camera_xml <<< "$xml")
+  if [ "$want" != off ]; then xml=${xml/'  </devices>'/"$(camera_xml "$want")"$'\n  </devices>'}; fi
+  printf '%s\n' "$xml" > "$DIR/domain.xml"
+  virsh define "$DIR/domain.xml" >/dev/null || die "could not change the camera of VM $NAME"
+  if [ "$want" = off ]; then rm -f "$DIR/camera"; else echo "$want" > "$DIR/camera"; fi
+}
+# setup_camera: what the guest needs to use the camera. The camera driver is in kernel-modules,
+# like the sound drivers. The browser account's logins have no seat, so it gets the camera
+# through the video group.
+setup_camera() {
+  [ "$(camera_id)" != off ] || return 0
+  local rc=0
+  vmsh <<'EOF' || rc=$?
+set -e
+id -nG browser | tr ' ' '\n' | grep -qx video || usermod -aG video browser
+if ! modinfo uvcvideo >/dev/null 2>&1; then
+  dnf -y -q install kernel-modules "kernel-modules-$(uname -r)" 2>/dev/null || { dnf -y -q install kernel-core kernel-modules; exit 42; }
+  modinfo uvcvideo >/dev/null 2>&1 || exit 42
+  # A camera that was there before its driver: let udev see it again, now that it can load one.
+  udevadm trigger --subsystem-match=usb --action=add || true
+fi
+EOF
+  case $rc in 0) ;; 42) log "Restarting the VM into a kernel with camera drivers"; reboot_vm;; *) die "could not set up the camera in VM $NAME";; esac
 }
 
 # ---------- browsers ----------
@@ -1352,6 +1457,7 @@ main() {
     WANT_DISPOSABLE=${DISPOSABLE:-0}
     if [ "$ISOLATE" = 1 ]; then write_isolation "$(random_mac)"; fi
     if [ "${AUDIO:-off}" != off ]; then audio_runtime_dir >/dev/null; echo "$AUDIO" > "$DIR/audio"; fi
+    if [ "${CAMERA:-off}" != off ]; then check_camera "$CAMERA"; echo "$CAMERA" > "$DIR/camera"; fi
     create_vm
     if [ "$WANT_DISPOSABLE" = 1 ]; then new_maintenance; fi
   else
@@ -1359,6 +1465,7 @@ main() {
     begin_maintenance
     switch_isolation
     switch_audio
+    switch_camera
   fi
   if [ "$(virsh domstate "$NAME")" != running ]; then net_up; virsh start "$NAME" >/dev/null; fi
   load_port; wait_vm
@@ -1368,6 +1475,7 @@ main() {
   setup_netguard
   setup_clock
   setup_audio
+  setup_camera
   setup_updates
   warn_mixing
   local made=() have=() p
@@ -1384,6 +1492,7 @@ main() {
   local used; used=$(vm 'df -h / | tail -1' | awk '{print $3" used of "$2}' | clean_text)
   end_maintenance
   [ "$(audio_mode)" = off ] || echo "Sound: $(audio_mode) (through this desktop's PipeWire, as the stream 'vm-browser $NAME')"
+  [ "$(camera_id)" = off ] || echo "Camera: USB device $(camera_id), the VM's while the VM runs"
   if is_disposable; then
     log "Done. VM $NAME is disposable and shut off: each session starts from its installed system ($used; file $(du -h "$DIR/base.qcow2" | cut -f1))"
   else
