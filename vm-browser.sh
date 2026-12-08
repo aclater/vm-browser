@@ -44,7 +44,7 @@ Options:
                        off (the default), out (playback only: the VM has no way to
                        record) or duplex (playback and this desktop's microphone).
                        Kept for later runs. The VM must have no browser open
-  --camera ID|auto     Hand one USB camera of this desktop to the VM while the VM runs.
+  --camera auto|ID     Hand one USB camera of this desktop to the VM while the VM runs.
                        auto finds the camera itself (with several, the first by USB
                        port, and it says which); or give the USB ID as lsusb prints it,
                        e.g. 046d:085c; off (the default) takes it away. The desktop
