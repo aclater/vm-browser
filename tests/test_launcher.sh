@@ -179,3 +179,51 @@ check "an overlong number as the clock answer counts as no answer" \
   bash -c 'clock_run 99999999999999999999999999 && ! grep -q clock $T/err'
 check "setup_clock lets chrony step at any time from the desktop clock device" \
   bash -c 'source ./vm-browser.sh; vmsh() { cat; }; out=$(setup_clock) && grep -q "makestep 1 -1" <<< "$out" && grep -q "refclock PHC /dev/ptp_kvm" <<< "$out" && grep -q "^echo ptp_kvm\|ptp_kvm > /etc/modules-load.d" <<< "$out"'
+
+# #46: a VM that is going down refuses logins; the launcher waits for it, says so on the desktop,
+# and says so too when it gives up. REFUSE is the number of logins the stub VM refuses first,
+# with pam_nologin's text; DEAD=1 makes it never answer.
+restart_env() {
+  launcher_for /usr/bin/firefox; rm -f "$T/calls" "$T/notes" "$T/refused"
+  cat > "$T/stubs/notify-send" <<'STUB'
+#!/bin/bash
+printf '%s|' "$@" >> "$T/notes"; echo >> "$T/notes"
+STUB
+  chmod +x "$T/stubs/notify-send"
+  cat > "$T/rstubs-ssh" <<'STUB'
+#!/bin/bash
+printf '%s\n' ssh "$@" -- >> "$T/calls"
+case "${*: -1}" in *is-active\ dnf*) exit 1;; *needs-restarting*) exit "${NEEDS_RESTART:-0}";; esac
+case "$*" in
+  *"is-active --quiet vm-browser-netguard.service")
+    [ -z "${DEAD:-}" ] || { echo "ssh: connect to host 127.0.0.1 port 2299: Connection refused" >&2; exit 255; }
+    n=$(cat "$T/refused" 2>/dev/null || echo 0)
+    if [ "$n" -lt "${REFUSE:-0}" ]; then
+      echo $((n+1)) > "$T/refused"
+      printf 'System is going down. Unprivileged users are not permitted to log in anymore. For technical details, see pam_nologin(8).\n\033]0;x\007$(touch %s/pwned)\n' "$T" >&2
+      exit 255
+    fi;;
+  *" date +%s") date +%s;;
+esac
+STUB
+  chmod +x "$T/rstubs-ssh"; mkdir -p "$T/rstubs"; cp "$T/rstubs-ssh" "$T/rstubs/ssh"
+}
+export -f restart_env
+check "a VM that refuses logins because it is going down is waited for, with one notice on the desktop, and the browser then starts" \
+  bash -c "restart_env && PATH=\$T/rstubs:\$PATH REFUSE=3 VMB_RESTART_POLL=0 $L 2>\$T/err && grep -q '^sh -c ' \$T/calls && [ \"\$(grep -c 'is restarting' \$T/notes)\" = 1 ] && grep -q 'is restarting; waiting' \$T/err && [ ! -e \$T/pwned ]"
+check "while the VM refuses logins the launcher asks every 15 s, not every 2 (no penalty from the VM's SSH server)" \
+  bash -c "restart_env && grep -q 'pause=\${VMB_RESTART_POLL:-15}' $L && s=\$SECONDS && PATH=\$T/rstubs:\$PATH REFUSE=2 VMB_RESTART_POLL=3 $L 2>/dev/null && [ \$((SECONDS-s)) -ge 6 ]"
+check "the wait for a restarting VM is longer than the wait for one that does not answer" \
+  bash -c "restart_env && s=\$SECONDS; PATH=\$T/rstubs:\$PATH REFUSE=4 VMB_START_WAIT=2 VMB_RESTART_POLL=1 $L 2>/dev/null && [ \$((SECONDS-s)) -ge 4 ] && grep -q '^sh -c ' \$T/calls"
+check "a VM that never answers ends the launcher with an error and a notice on the desktop, and no browser" \
+  bash -c "restart_env; PATH=\$T/rstubs:\$PATH DEAD=1 VMB_START_WAIT=3 $L 2>\$T/err; rc=\$?; [ \$rc = 1 ] && grep -q 'Could not start the browser in VM testvm' \$T/notes && grep -q 'not reachable' \$T/err && ! grep -q '^sh -c ' \$T/calls && ! grep -q 'is restarting' \$T/notes && ! compgen -G \"\$T/home/vm-browser-testvm/session.*\" >/dev/null"
+check "a VM that was restarting and did not come back says that" \
+  bash -c "restart_env; PATH=\$T/rstubs:\$PATH REFUSE=999 VMB_RESTART_WAIT=2 VMB_RESTART_POLL=1 $L 2>/dev/null; [ \$? = 1 ] && grep -q 'was restarting and did not come back' \$T/notes"
+check "a VM that is kept running is restarted when its last browser closes, if it needs a restart" \
+  bash -c "restart_env && PATH=\$T/rstubs:\$PATH VMB_KEEP_RUNNING=1 NEEDS_RESTART=1 $L 2>/dev/null && grep -qx reboot \$T/calls && ! grep -qx shutdown \$T/calls"
+check "a VM that is kept running and needs no restart is left alone; so is one that could not be asked" \
+  bash -c "restart_env && PATH=\$T/rstubs:\$PATH VMB_KEEP_RUNNING=1 NEEDS_RESTART=0 $L 2>/dev/null && ! grep -qxE 'reboot|shutdown' \$T/calls && rm -f \$T/calls && PATH=\$T/rstubs:\$PATH VMB_KEEP_RUNNING=1 NEEDS_RESTART=255 $L 2>/dev/null; ! grep -qxE 'reboot|shutdown' \$T/calls"
+check "a VM that is shut down when its last browser closes is not restarted first" \
+  bash -c "restart_env && PATH=\$T/rstubs:\$PATH NEEDS_RESTART=1 $L 2>/dev/null && grep -qx shutdown \$T/calls && ! grep -qx reboot \$T/calls"
+check "automatic updates never restart a VM themselves, persistent or disposable, and the guest keeps its journal" \
+  bash -c 'source ./vm-browser.sh; UPDATE=0; for w in 0 1; do WANT_DISPOSABLE=$w; out=$(vmsh() { cat; }; setup_updates); grep -q "reboot = never" <<< "$out" && ! grep -q when-needed <<< "$out" && grep -q "Storage=persistent" <<< "$out" && grep -q "SystemMaxUse=100M" <<< "$out" || exit 1; done'

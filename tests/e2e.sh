@@ -293,6 +293,11 @@ pass "--camera: a VM whose camera is unplugged starts without it; the guest has 
 ./vm-browser.sh --name "$NAME" --camera off >/dev/null || fail "the run with --camera off failed"
 { [ ! -e "$D/camera" ] && ! virsh dumpxml --inactive "$NAME" | grep -q '<hostdev'; } || fail "--camera off left the VM a device of the desktop"
 pass "--camera off: the device is gone from the definition"
+# #46: automatic updates never restart the VM themselves, and the guest keeps its journal.
+adm 'grep -qx "reboot = never" /etc/dnf/automatic.conf' || fail "a persistent VM's automatic updates may still restart it"
+# shellcheck disable=SC2016  # expanded in the guest
+adm 'sudo test -d /var/log/journal/"$(cat /etc/machine-id)" && grep -qx Storage=persistent /etc/systemd/journald.conf.d/vm-browser.conf' || fail "the guest does not keep its journal"
+pass "automatic updates do not restart the VM; the guest's journal is kept on disk"
 # --camera auto on a machine without a camera: the run stops before it changes the VM.
 if ! grep -qsx 0e /sys/bus/usb/devices/*:*/bInterfaceClass; then
   ./vm-browser.sh --name "$NAME" --camera auto > "$XDG_RUNTIME_DIR/camera.log" 2>&1 && fail "--camera auto succeeded on a machine without a camera"

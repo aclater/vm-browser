@@ -550,13 +550,23 @@ end_maintenance() {
   flock -u 8
   rm -f "$RUN/maintenance"; trap - EXIT
 }
-# setup_updates: automatic updates reboot a persistent VM when they need to. In a disposable VM
-# they are lost at shutdown anyway, so they never reboot it (that would close the browsers in
-# every session until the base is updated).
+# setup_updates: automatic updates never reboot the VM themselves (#46). dnf-automatic's reboot is
+# "shutdown -r +5" with a warning nobody sees: for five minutes no browser could be started, then
+# the open ones were killed. And its timer, due while the desktop slept, fires the moment the
+# desktop wakes. A VM is shut down when its last browser closes, so an update that needs a
+# restart takes effect at the next start; a VM that is kept running (VMB_KEEP_RUNNING) is
+# restarted by the launcher then, if it needs it. Every run sets this, so a VM made by an older
+# version gets it from its next vm-browser.sh run.
+# The guest also keeps its journal across restarts, at most 100 MB, so a failure can be read
+# after the restart that followed it.
 setup_updates() {
-  local r=when-needed; [ "$WANT_DISPOSABLE" = 1 ] && r=never
-  vmsh "$r" <<'EOF'
-sed -i "s/^reboot = .*/reboot = $1/" /etc/dnf/automatic.conf
+  vmsh <<'EOF'
+sed -i "s/^reboot = .*/reboot = never/" /etc/dnf/automatic.conf
+if [ ! -f /etc/systemd/journald.conf.d/vm-browser.conf ]; then
+  mkdir -p /etc/systemd/journald.conf.d
+  printf '[Journal]\nStorage=persistent\nSystemMaxUse=100M\n' > /etc/systemd/journald.conf.d/vm-browser.conf
+  systemctl restart systemd-journald && journalctl --flush || true
+fi
 EOF
   if [ "$UPDATE" = 1 ]; then log "Installing updates"; vmsh <<< 'dnf -y -q upgrade'; fi
 }
@@ -1341,14 +1351,37 @@ if [ -f "$DIR/base.qcow2" ] && [ -n "$(find "$DIR/base.qcow2" -mtime +7 2>/dev/n
   notify-send -a vm-browser "VM $VM: installed system is over a week old" "Each session downloads the updates again. Update it with: vm-browser.sh --name $VM --update" 2>/dev/null || true
 fi
 # Wait for the VM, and for its network guard to be active: no browser starts without it.
-up=""
-for _ in $(seq 1 60); do
-  "${SSH[@]}" systemctl is-active --quiet vm-browser-netguard.service 2>/dev/null && { up=1; break; }
+# A VM that is going down (a restart or shutdown started inside it, or the shutdown after
+# another launcher closed) refuses the browser account's logins until it is back. That is not
+# "unreachable": say so on the desktop once and wait for it, up to 15 minutes (VMB_RESTART_WAIT).
+# Each refused login counts against this desktop's address at the VM's SSH server, which stops
+# answering after a few in a row: while the VM refuses, ask every 15 s, not every 2.
+# What the VM's side sends is only ever searched for those messages.
+note() { command -v notify-send >/dev/null && notify-send -a vm-browser "$1" "$2" 2>/dev/null; return 0; }
+up="" restart="" end=$((SECONDS + ${VMB_START_WAIT:-180}))
+while [ "$SECONDS" -lt "$end" ]; do
+  err=$("${SSH[@]}" systemctl is-active --quiet vm-browser-netguard.service 2>&1 >/dev/null) && { up=1; break; }
+  pause=2
+  if grep -qiE 'System is going down|not permitted to log in|pam_nologin|Not allowed at this time' <<< "${err:0:2000}"; then
+    pause=${VMB_RESTART_POLL:-15}
+    if [ -z "$restart" ]; then
+      restart=1; end=$((SECONDS + ${VMB_RESTART_WAIT:-900}))
+      echo "vm-browser: VM $VM is restarting; waiting for it" >&2
+      note "VM $VM is restarting" "The browser opens when the VM is back. This can take a few minutes."
+    fi
+  fi
   # A VM that was still shutting down when this launcher started: start it again.
   if [ "$(virsh domstate "$VM" 2>/dev/null)" = "shut off" ]; then flock -w 120 9; start_vm; flock -u 9; fi
-  sleep 2
+  sleep "$pause"
 done
-[ -n "$up" ] || { rm -f "$RUN/session.$$"; echo "vm-browser: VM $VM is not reachable, or its network guard isn't active" >&2; exit 1; }
+if [ -z "$up" ]; then
+  rm -f "$RUN/session.$$"
+  if [ -n "$restart" ]; then m="It was restarting and did not come back in time. Try again in a few minutes."
+  else m="It did not answer, or its network guard isn't active. Check it with: vm-browser.sh --name $VM --update"; fi
+  echo "vm-browser: VM $VM is not reachable. $m" >&2
+  note "Could not start the browser in VM $VM" "$m"
+  exit 1
+fi
 # A VM that was paused or restored from a saved state wakes with a stale clock, and sign-ins and
 # TLS fail until it is right. The guest corrects it from the desktop's clock within seconds
 # (setup_clock in vm-browser.sh): wait for that, up to 30 s (VMB_CLOCK_WAIT). What the VM answers is only ever
@@ -1408,6 +1441,16 @@ others() {   # true if another launcher of this VM is still open (session files 
   compgen -G "$RUN/session.*" >/dev/null
 }
 flock -w 120 9; rm -f "$RUN/session.$$"; others; last=$?; flock -u 9
+# A VM that is kept running never gets the restart an update may need from being shut down:
+# restart it now, while no browser is open, if it says it needs one (dnf's exit code 1; a VM
+# that lies about it only gains or loses a restart of itself). Automatic updates never restart
+# a VM on their own (setup_updates in vm-browser.sh).
+if [ $last -ne 0 ] && [ -n "${VMB_KEEP_RUNNING:-}" ] && [ ! -f "$DIR/base.qcow2" ]; then
+  "${SSH[@]}" 'dnf -q needs-restarting -r >/dev/null 2>&1; [ $? -ne 1 ]' 2>/dev/null
+  if [ $? -eq 1 ]; then
+    flock -w 120 9; others || maintaining || virsh reboot "$VM" >/dev/null 2>&1; flock -u 9
+  fi
+fi
 if [ $last -ne 0 ] && [ -z "${VMB_KEEP_RUNNING:-}" ]; then
   for _ in $(seq 1 120); do   # up to an hour
     [ ! -f "$DIR/base.qcow2" ] || break
