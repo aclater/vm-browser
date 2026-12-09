@@ -237,12 +237,15 @@ A VM has no camera by default. `--camera` hands it one USB camera of your deskto
 - **Prisma Access Browser** installs a root service that loads eBPF hooks to protect the browser's processes. If the kernel's security-module list lacks `bpf`, its installer rewrites the boot command line in a way that drops SELinux. The script checks for `bpf` first and refuses to continue without it. Current Fedora and RHEL kernels include it.
 - **Chromium on RHEL** comes from EPEL, so the script enables CodeReady Builder and EPEL.
 - **ISO installs** boot the installer kernel straight from the ISO and supply a kickstart on a second virtual disc labelled `OEMDRV`, so `virt-install` isn't needed. DVD ISOs install from the disc. Fedora netinstall ISOs use Fedora's mirrors through a metalink, which pins the hash of the repository metadata (and so of every package), and RHEL boot ISOs register with the activation key during installation. The install files that hold the key are deleted however the install ends, and the copies Anaconda leaves in the VM are removed during setup.
-- **Automatic updates** use `dnf5-automatic` on Fedora and `dnf-automatic` on RHEL. Because the VM is off while no browser is open, a daily run it missed happens within an hour of its next start, and a reboot it needs closes any open browser window. Disposable VMs never reboot for updates.
+- **Automatic updates** use `dnf5-automatic` on Fedora and `dnf-automatic` on RHEL. Because the VM is off while no browser is open, a daily run it missed happens within an hour of its next start, or the moment your desktop wakes if the VM was open while it slept. Updates never restart the VM themselves: a restart would close your browsers. An update that needs a restart (a new kernel, a new C library) takes effect the next time the VM starts, which is after you have closed its last browser. So it waits as long as you keep a browser of that VM open, with no upper limit: close the VM's browsers now and then, at least after a day's work. With `VMB_KEEP_RUNNING=1` the launcher restarts the VM when its last browser closes, if it needs it.
+- **A VM that is restarting or shutting down** when you open a browser is waited for, up to 15 minutes, with a desktop notification saying so; the browser opens when the VM is back. If the VM can't be reached at all, a notification says that too.
+- **VMs made by an older version** restarted themselves five minutes after such an update, closing the open browsers. Run `./vm-browser.sh --name <vm> --update` once (with the VM's browsers closed) to give an existing VM the new setting and new launchers.
+- **The guest's journal** is kept across restarts, at most 100 MB, so `sudo journalctl -b -1` in the admin shell shows what happened before the last restart.
 - **Display:** the browser renders on the VM's CPU, since there's no GPU passthrough. That's fine for documents and web apps, but not for games or heavy video.
 
 ## Testing
 
-Every pull request that changes the script runs ShellCheck, 324 unit checks that need no VM, and an end-to-end test that builds a real Fedora VM on GitHub's runner. [TESTING.md](TESTING.md) lists what was tested on a desktop and on the runner, with dates and results.
+Every pull request that changes the script runs ShellCheck, 333 unit checks that need no VM, and an end-to-end test that builds a real Fedora VM on GitHub's runner. [TESTING.md](TESTING.md) lists what was tested on a desktop and on the runner, with dates and results.
 
 ## Security and contributing
 

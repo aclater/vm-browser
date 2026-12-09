@@ -2,6 +2,21 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## A VM that restarts under the launcher (#46), tested 2026-12-09
+
+On a Fedora 45 desktop (GNOME), with a new Fedora 44 VM built by the changed script (OpenSSH 10 in the guest, default `PerSourcePenalties`):
+
+| Scenario | Result |
+|---|---|
+| The new VM has `reboot = never` in `/etc/dnf/automatic.conf` and a journal on disk | pass |
+| A real `sudo shutdown -r +5` in the guest (`/run/nologin` appears at once); 15 s later the launcher is started with `--version` | it printed "VM is restarting; waiting for it", showed the desktop notification, waited 298 s through the restart and then ran Firefox (`Mozilla Firefox 161.0`, exit 0) |
+| The guest's journal of that boot, read after the restart | 19 refused logins of the browser account, 15 s apart; no penalty and no dropped connection from the SSH server |
+| The journal of the earlier boots is still there after two more restarts | pass |
+
+Simulated only, with stand-ins for ssh, virsh and notify-send in `tests/run.sh` (9 checks): the notification when a VM never answers, a restart that takes longer than the wait, and the restart of a VM kept running with `VMB_KEEP_RUNNING=1` (in the real guest, `dnf needs-restarting -r` run by the browser account did return 1 when a restart was needed).
+
+Not tested: a real dnf-automatic run that installs an update needing a restart, RHEL guests (dnf 4, `dnf-automatic`), a VM made by an older version taken through `--update`, and a desktop that sleeps with the VM open.
+
 ## Finding the camera (`--camera auto`), tested 2026-12-08
 
 | Scenario | How | Result |
