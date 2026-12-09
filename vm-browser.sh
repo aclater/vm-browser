@@ -20,7 +20,10 @@ Options:
   --rpm FILE           Install a browser from a local RPM (repeatable)
   --name NAME          VM name (default: <os><version>-browsers)
   --port N             Local SSH port (default: first free from 2230)
-  --memory GiB         RAM (default 4)   --cpus N (default 4)   --disk SIZE (default 12G)
+  --memory GiB         RAM (default 8; a video call with several tabs needs it)
+                       --cpus N (default 4)   --disk SIZE (default 12G)
+                       On an existing VM, --memory changes its size: the VM is shut down
+                       and starts with the new size (no browser may be open)
   --lan                Let the VM reach your local network (default: blocked). Your
                        desktop's loopback and its own addresses (taken at setup)
                        stay blocked either way. A later run without --lan blocks
@@ -54,32 +57,35 @@ Options:
                        no browser open
   --update             Install the guest's updates now (for a disposable VM: into its
                        installed system). Needs no browser
+  --diagnose           Print the memory state of the running VM (free, swap, the kernel's
+                       memory-pressure counters, memory messages from the journal), for a
+                       VM that froze or whose windows closed. Changes nothing
   -h, --help
 EOF
 }
 
-OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=4 CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 ISOLATE="" ALLOW_PORTS="" ALLOW_SET="" AUDIO=""
+OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=8 MEM_SET="" CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 DIAGNOSE=0 ISOLATE="" ALLOW_PORTS="" ALLOW_SET="" AUDIO=""
 BROWSERS=() RPMS=() AUDIO_SET="" CAMERA="" CAMERA_SET=""
 parse_args() {
 while [ $# -gt 0 ]; do
   case "$1" in
     --os) OS=$2; shift 2;; --version) VER=$2; shift 2;; --image) IMAGE=$(realpath "$2"); shift 2;;
     --rhsm) RHSM=$(realpath "$2"); shift 2;; --rpm) RPMS+=("$(realpath "$2")"); shift 2;;
-    --name) NAME=$2; shift 2;; --port) PORT=$2; shift 2;; --memory) MEM=$2; shift 2;;
+    --name) NAME=$2; shift 2;; --port) PORT=$2; shift 2;; --memory) MEM=$2; MEM_SET=1; shift 2;;
     --cpus) CPUS=$2; shift 2;; --disk) DISK=$2; shift 2;; --lan) LAN=1; shift;; -h|--help) usage; exit 0;;
     --isolate) ISOLATE=1; shift;; --no-isolate) ISOLATE=0; shift;;
     --allow-port) ALLOW_PORTS+="${ALLOW_PORTS:+,}${2:-}"; ALLOW_SET=1; shift 2;;
     --audio) AUDIO=${2:-}; AUDIO_SET=1; shift 2;;
     --camera) CAMERA=${2:-}; CAMERA_SET=1; shift 2;;
-    --disposable) DISPOSABLE=1; shift;; --persistent) DISPOSABLE=0; shift;; --update) UPDATE=1; shift;;
+    --disposable) DISPOSABLE=1; shift;; --persistent) DISPOSABLE=0; shift;; --update) UPDATE=1; shift;; --diagnose) DIAGNOSE=1; shift;;
     chrome|chromium|brave|firefox|prisma) BROWSERS+=("$1"); shift;;
     *) echo "Unknown argument: $1"; usage; exit 1;;
   esac
 done
 case "$OS" in fedora) VER=${VER:-44};; rhel) VER=${VER:-10};; *) echo "--os must be fedora or rhel"; exit 1;; esac
 NAME=${NAME:-$OS$VER-browsers}
-[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] \
-  || { echo "Choose at least one browser or --rpm (or --update, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio, --camera for an existing VM)."; usage; exit 1; }
+[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ "$DIAGNOSE" = 1 ] || [ -n "$MEM_SET" ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] \
+  || { echo "Choose at least one browser or --rpm (or --update, --diagnose, --memory, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio, --camera for an existing VM)."; usage; exit 1; }
 check_options
 }
 
@@ -1049,6 +1055,83 @@ EOF
   case $rc in 0) ;; 42) log "Restarting the VM into a kernel with sound drivers"; reboot_vm;; *) die "could not set up sound in VM $NAME";; esac
 }
 
+# ---------- memory (--memory, zram, --diagnose) ----------
+# A guest with too little memory and no swap does not crash: it thrashes in direct reclaim, stops
+# answering, and the display link to the desktop eventually hangs up with every window on it.
+# So new VMs get 8 GiB (--memory changes it), a compressed swap in RAM (zram) that makes a spike
+# slow instead of fatal, and --diagnose reads the guest's memory state afterwards.
+# vm_memory_kib: the VM's configured (maximum) memory in KiB, from its stored definition.
+vm_memory_kib() { virsh dominfo "$NAME" 2>/dev/null | awk '/^Max memory:/ { print $3; exit }'; }
+# switch_memory: applies --memory to an existing VM. The VM is shut down for it (no browser may be
+# open), which also drops a saved memory state: a restore would bring back the old size. The
+# stored definition changes (virsh --config), and the VM boots with the new size when this run
+# starts it. A size is only ever taken at a full boot, never while a VM runs or is restored.
+switch_memory() {
+  [ -n "$MEM_SET" ] || return 0
+  local cur want=$((MEM * 1048576))
+  cur=$(vm_memory_kib)
+  [[ $cur =~ ^[0-9]+$ ]] || die "could not read the memory size of VM $NAME"
+  [ "$cur" != "$want" ] || return 0
+  run_dir
+  if open_sessions; then die "VM $NAME has a browser open. Close its browsers and run this again"; fi
+  log "Memory of VM $NAME: $((cur / 1048576)) GiB -> $MEM GiB (the VM is shut down and booted again with it)"
+  stopped_definition "memory size" >/dev/null || exit 1
+  # The maximum may not be below the current size, so raise it first and lower it last.
+  if [ "$want" -gt "$cur" ]; then
+    virsh setmaxmem "$NAME" "${MEM}GiB" --config >/dev/null && virsh setmem "$NAME" "${MEM}GiB" --config >/dev/null
+  else
+    virsh setmem "$NAME" "${MEM}GiB" --config >/dev/null && virsh setmaxmem "$NAME" "${MEM}GiB" --config >/dev/null
+  fi || die "could not change the memory of VM $NAME (it keeps its old size)"
+}
+# setup_zram: swap in compressed RAM (zram-generator), half of the guest's RAM. Without any swap
+# the kernel can only drop and re-read file pages under pressure, which is the freeze. Every run
+# of this script does this, so a VM made by an older version gets it from its next run (--update
+# included). Best effort: a guest whose repositories lack the package, or whose kernel lacks the
+# zram module, is told so and goes on without it.
+setup_zram() {
+  local rc=0
+  vmsh <<'EOF' || rc=$?
+rpm -q zram-generator >/dev/null 2>&1 || dnf -y -q install zram-generator || exit 42
+if ! grep -q '^# vm-browser zram$' /etc/systemd/zram-generator.conf 2>/dev/null; then
+  printf '%s\n' '# vm-browser zram' '[zram0]' 'zram-size = ram / 2' 'compression-algorithm = zstd' > /etc/systemd/zram-generator.conf
+fi
+printf 'vm.swappiness = 100\nvm.page-cluster = 0\n' > /etc/sysctl.d/99-vm-browser-zram.conf
+modprobe zram 2>/dev/null || true
+systemctl daemon-reload
+systemctl restart systemd-zram-setup@zram0.service 2>/dev/null || true
+sysctl -q -p /etc/sysctl.d/99-vm-browser-zram.conf >/dev/null 2>&1 || true
+swapon --show=NAME --noheadings | grep -q zram || exit 43
+EOF
+  case $rc in
+    0) ;;
+    42) echo "WARNING: VM $NAME: zram-generator could not be installed; the VM has no swap" >&2;;
+    43) echo "WARNING: VM $NAME: zram swap is configured but not active yet; it starts at the VM's next boot" >&2;;
+    *) echo "WARNING: VM $NAME: could not set up zram swap" >&2;;
+  esac
+}
+# diagnose: prints the running guest's memory state. Everything the guest says is hostile text
+# for this terminal: control characters (escape sequences) are removed and the length is capped.
+diagnose_filter() { LC_ALL=C tr -d '\000-\010\013-\037\177' | head -c 60000; }
+diagnose() {
+  [ "$(virsh domstate "$NAME" 2>/dev/null)" = running ] \
+    || die "VM $NAME is not running. Open one of its browsers first: --diagnose reads the running guest, and its journal of the previous boot"
+  load_port
+  echo "VM $NAME, configured memory: $(( $(vm_memory_kib) / 1024 )) MiB"
+  vmsh <<'EOF' 2>&1 | diagnose_filter
+echo "== uptime"; uptime
+echo "== free -m"; free -m
+echo "== swap"; swapon --show 2>&1; zramctl 2>&1
+echo "== /proc/vmstat (since boot; fast-growing allocstall and pgscan_direct mean thrashing)"
+grep -E '^(allocstall|pgscan_direct|pgsteal_direct|pgscan_kswapd|pgsteal_kswapd|workingset_refault|pswpin|pswpout|oom_kill|pgmajfault)' /proc/vmstat
+echo "== memory pressure (PSI)"; head -c 400 /proc/pressure/memory 2>&1
+echo "== largest processes (RSS in KiB)"; ps -eo rss,comm --sort=-rss 2>&1 | head -n 11
+echo "== journal, this boot: memory messages"
+journalctl -b --no-pager -q 2>&1 | grep -iE 'out of memory|oom|hung task|blocked for more than|page allocation|soft lockup' | tail -n 40
+echo "== journal, previous boot: memory messages"
+journalctl -b -1 --no-pager -q 2>&1 | grep -iE 'out of memory|oom|hung task|blocked for more than|page allocation|soft lockup' | tail -n 40
+EOF
+}
+
 # ---------- camera (--camera) ----------
 # One USB camera of this desktop, named by its USB vendor and product ID, is part of the VM's
 # definition as a USB device of the host. The VM has it from start to shutdown, and launchers
@@ -1301,7 +1384,9 @@ write_launcher() {
     printf 'VM=%q DIR=%q KEY=%q KH=%q PORT=%q EXE=%q\n' "$NAME" "$DIR" "$BKEYF" "$KH" "$PORT" "$exe"
     cat <<'LAUNCHER'
 export LIBVIRT_DEFAULT_URI=qemu:///session
-SSH=(ssh -F none -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=3 -o UserKnownHostsFile="$KH" -p "$PORT" browser@127.0.0.1)
+# ServerAlive*: a VM that stops answering ends the connection (and with it the windows) after
+# 15 s x 12 = 3 minutes, which the launcher then reports, instead of leaving it hung for good.
+SSH=(ssh -F none -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=3 -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o UserKnownHostsFile="$KH" -p "$PORT" browser@127.0.0.1)
 # One session file per open launcher, so the VM can be stopped when the last one closes.
 BASE="${XDG_RUNTIME_DIR:-/tmp/vm-browser-$(id -u)}"; RUN="$BASE/vm-browser-$VM"
 mkdir -p -m 700 "$BASE" "$RUN"
@@ -1424,11 +1509,49 @@ for i in $(seq 1 60); do   # up to 3 s; on GNOME it fails within milliseconds
   sleep 0.05
 done
 kill "$pp" 2>/dev/null; wait "$pp" 2>/dev/null
+# Low memory in the VM: a guest that runs out of memory slows to a stop (no OOM kill) and its
+# display link then drops. Checked once now and then every VMB_MEM_POLL seconds (30) while the
+# windows are open; one notification per low spell. Low is under 512 MiB or 5% available.
+# What the VM answers is only ever read as numbers. low_mem: 0 low, 1 not low, 2 no answer.
+low_mem() {
+  local m
+  m=$(timeout 10 "${SSH[@]}" "grep -E '^Mem(Total|Available):' /proc/meminfo" 2>/dev/null | head -c 400) || return 2
+  MEM_AVAIL=$(sed -n 's/^MemAvailable: *\([0-9]\{1,12\}\) kB$/\1/p' <<< "$m" | head -1)
+  MEM_TOTAL=$(sed -n 's/^MemTotal: *\([0-9]\{1,12\}\) kB$/\1/p' <<< "$m" | head -1)
+  [ -n "$MEM_AVAIL" ] && [ -n "$MEM_TOTAL" ] && [ "$MEM_TOTAL" -gt 0 ] || return 2
+  [ "$MEM_AVAIL" -lt 524288 ] || [ $((MEM_AVAIL * 100 / MEM_TOTAL)) -lt 5 ]
+}
+mem_note() {
+  echo "vm-browser: VM $VM is low on memory ($((MEM_AVAIL / 1024)) of $((MEM_TOTAL / 1024)) MiB available)" >&2
+  note "VM $VM is low on memory" "$((MEM_AVAIL / 1024)) of $((MEM_TOTAL / 1024)) MiB left. It may freeze. Close tabs or a call; for more memory: vm-browser.sh --name $VM --memory GiB"
+}
+memwatch() {   # $1: 0 when the check above found memory low (already told)
+  local told="" sl="" rc
+  [ "${1:-1}" -ne 0 ] || told=1
+  trap '[ -z "$sl" ] || kill "$sl" 2>/dev/null; exit 0' TERM
+  while :; do
+    sleep "${VMB_MEM_POLL:-30}" & sl=$!; wait "$sl"
+    low_mem; rc=$?
+    if [ $rc -eq 0 ]; then [ -n "$told" ] || { told=1; mem_note; }; elif [ $rc -eq 1 ]; then told=""; fi
+  done
+}
+low_mem; first=$?; [ $first -ne 0 ] || mem_note
+memwatch $first 9>&- & mw=$!
+began=$SECONDS
 waypipe "${SECCTX[@]}" --no-gpu "${SSH[@]}" "$CMD" 9>&-; rc=$?
+kill "$mw" 2>/dev/null; wait "$mw" 2>/dev/null
 # A browser that ends with an error (a crash, not a normal close) is reported once, so it doesn't
 # look like a silent shutdown. 255 is ssh's own failure: the VM could not be reached.
+# A session of at least 20 s (VMB_DROP_MIN) whose display link then dropped is told apart: a VM that is running
+# but does not answer has stopped responding (out of memory is the usual cause); one that
+# answers again lost the link only.
 if [ $rc -ne 0 ]; then
-  if [ $rc -eq 255 ]; then t="Could not reach VM $VM" m="The connection to the VM failed (ssh exit 255)."
+  answers=1; timeout 10 "${SSH[@]}" true >/dev/null 2>&1 || answers=""
+  if [ $((SECONDS - began)) -ge "${VMB_DROP_MIN:-20}" ] && [ -z "$answers" ] && [ "$(virsh domstate "$VM" 2>/dev/null)" = running ]; then
+    t="VM $VM stopped responding" m="It is running but does not answer, and its windows closed with the display link. Out of memory? Diagnose: vm-browser.sh --name $VM --diagnose. More memory: --memory GiB."
+  elif [ $rc -eq 255 ] && [ $((SECONDS - began)) -ge "${VMB_DROP_MIN:-20}" ]; then
+    t="Display link to VM $VM dropped" m="The windows closed with it; the VM answers again. Out of memory? Diagnose: vm-browser.sh --name $VM --diagnose"
+  elif [ $rc -eq 255 ]; then t="Could not reach VM $VM" m="The connection to the VM failed (ssh exit 255)."
   else t="Browser in VM $VM ended abnormally" m="Exit code $rc. Details: ssh to the VM, then: sudo coredumpctl list; sudo journalctl -b"; fi
   echo "vm-browser: $t ($m)" >&2
   command -v notify-send >/dev/null && notify-send -a vm-browser "$t" "$m" 2>/dev/null || true
@@ -1539,6 +1662,10 @@ EOF
 main() {
   parse_args "$@"
   setup
+  if [ "$DIAGNOSE" = 1 ]; then
+    virsh dominfo "$NAME" >/dev/null 2>&1 || die "VM $NAME doesn't exist"
+    diagnose; return 0
+  fi
   [ "$CAMERA" != auto ] || pick_camera
   if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
     [ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || die "VM $NAME doesn't exist yet; name a browser or --rpm to create it"
@@ -1555,6 +1682,7 @@ main() {
     switch_isolation
     switch_audio
     switch_camera
+    switch_memory
   fi
   if [ "$(virsh domstate "$NAME")" != running ]; then net_up; virsh start "$NAME" >/dev/null; fi
   load_port; wait_vm
@@ -1563,6 +1691,7 @@ main() {
   ensure_guest_packages
   setup_netguard
   setup_clock
+  setup_zram
   setup_audio
   setup_camera
   setup_updates
