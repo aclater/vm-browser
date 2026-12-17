@@ -1189,9 +1189,13 @@ if ! grep -q '^# vm-browser zram$' /etc/systemd/zram-generator.conf 2>/dev/null;
   printf '%s\n' '# vm-browser zram' '[zram0]' 'zram-size = ram / 2' 'compression-algorithm = zstd' > /etc/systemd/zram-generator.conf
 fi
 printf 'vm.swappiness = 100\nvm.page-cluster = 0\n' > /etc/sysctl.d/99-vm-browser-zram.conf
-modprobe zram 2>/dev/null || true
-systemctl daemon-reload
-systemctl restart systemd-zram-setup@zram0.service 2>/dev/null || true
+# Swap in use is left alone: restarting its setup service takes the swap away and then fails.
+if ! swapon --show=NAME --noheadings | grep -q zram; then
+  modprobe zram 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl reset-failed systemd-zram-setup@zram0.service dev-zram0.swap 2>/dev/null || true
+  systemctl start dev-zram0.swap 2>/dev/null || true
+fi
 sysctl -q -p /etc/sysctl.d/99-vm-browser-zram.conf >/dev/null 2>&1 || true
 swapon --show=NAME --noheadings | grep -q zram || exit 43
 EOF

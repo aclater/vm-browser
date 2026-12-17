@@ -4,6 +4,7 @@
 # (libvirt user session). CI runs it in a Fedora container (.github/workflows/e2e.yml);
 # locally: tests/e2e.sh [extra vm-browser.sh options]. It removes its VM at the end.
 set -euo pipefail
+trap 'echo "E2E stopped at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(dirname "$0")/.."
 NAME=${E2E_NAME:-vmb-e2e-$$}
 export LIBVIRT_DEFAULT_URI=qemu:///session
@@ -216,10 +217,10 @@ kill "$s45" 2>/dev/null || true; rm -f "$R45/session.$s45"
 grep -q "because a browser is open" "$XDG_RUNTIME_DIR/run45.log" || fail "the run does not say why the VM still runs"
 pass "a run of the script shuts the VM down when no browser is open, and leaves it alone when one is (#45)"
 
-# #48: the VM has been restarted since its setup, so its compressed swap must be in use now.
+# #48: the compressed swap must be in use, also after a run of the script on a running VM.
 zram=$("${ASSH[@]}" 'swapon --show=NAME,SIZE --noheadings') || true
-grep -q zram <<< "$zram" || { "${ASSH[@]}" 'uname -r; modinfo -n zram; systemctl status systemd-zram-setup@zram0.service --no-pager; cat /etc/systemd/zram-generator.conf; sudo journalctl -b --no-pager | grep -i zram | tail -20' >&2 || true; fail "the VM has no zram swap after a restart"; }
-pass "the VM's zram swap is active after a restart: $zram"
+grep -q zram <<< "$zram" || { "${ASSH[@]}" 'uname -r; modinfo -n zram; systemctl status systemd-zram-setup@zram0.service --no-pager; cat /etc/systemd/zram-generator.conf; sudo journalctl -b --no-pager | grep -i zram | head -40' >&2 || true; fail "the VM has no zram swap"; }
+pass "the VM's zram swap is in use: $zram"
 
 # --notify (#30): a page's notification in the VM's Firefox and Chromium reaches the desktop under
 # the launcher of the browser that sent it, as plain text, and goes away when the page closes it.
@@ -244,12 +245,12 @@ const who = new URLSearchParams(location.search).get("who");
 setTimeout(() => { const n = new Notification("Title of " + who, {body: "<b>bold</b> & more"}); setTimeout(() => n.close(), 6000); }, 4000);
 </script>
 GUEST
-  "${SSH[@]}" 'cd ~/e2e && setsid python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null & sleep 1'
+  "${SSH[@]}" 'cd ~/e2e || exit; setsid python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null & sleep 1'
   nlaunch() {   # nlaunch PACKAGE WHO: opens the page in that browser and waits for its notification and its withdrawal
     local n
     PATH="$N/bin:$PATH" VMB_KEEP_RUNNING=1 "$HOME/.local/bin/vmb-$NAME-$1" "http://localhost:8000/n.html?who=$2" > "$N/$2.log" 2>&1 & npids+=" $!"
-    for _ in $(seq 1 90); do n=$(grep -n "|Title of $2|" "$N/calls" | head -1 | cut -d: -f1); [ -z "$n" ] || break; sleep 2; done
-    [ -n "$n" ] || { cat "$N/calls" >&2; tail -20 "$N/$2.log" >&2; fail "no notification of $2 on the desktop"; }
+    for _ in $(seq 1 90); do n=$(grep -n "|Title of $2|" "$N/calls" | head -1 | cut -d: -f1) || true; [ -z "$n" ] || break; sleep 2; done
+    [ -n "$n" ] || { cat "$N/calls" >&2; tail -20 "$N/$2.log" >&2; "${SSH[@]}" 'pgrep -af "[n]otifyd|[f]irefox|[c]hrom" | cut -c1-160 | head -15; busctl --user list 2>&1 | grep -i notif; curl -sI http://localhost:8000/n.html | head -1' >&2 || true; fail "no notification of $2 on the desktop"; }
     sed -n "${n}p" "$N/calls"
     sed -n "${n}p" "$N/calls" | grep -qF "|--hint=string:desktop-entry:vmb-$NAME-$1|" || fail "the notification of $2 is not shown under its launcher"
     sed -n "${n}p" "$N/calls" | grep -q '|[^|]*‹b›bold‹/b› ＆ more|$' || fail "the notification of $2 is not shown as plain text"
@@ -266,7 +267,7 @@ GUEST
   "${SSH[@]}" 'pgrep -f "[v]m-browser-notifyd" >/dev/null' && fail "the notification service runs on with no launcher open"
   # --site (#31): the site's own launcher opens an app window with the window class its menu entry
   # names, and the site's notifications are shown under it, not under Chromium's.
-  "${SSH[@]}" 'cd ~/e2e && setsid python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null & sleep 1'
+  "${SSH[@]}" 'cd ~/e2e || exit; setsid python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null & sleep 1'
   VMB_KEEP_RUNNING=1 ./vm-browser.sh --name "$NAME" --site "E2E Site=http://localhost:8000/n.html?who=site" > "$N/run.log" 2>&1 || { tail -20 "$N/run.log" >&2; fail "the run with --site failed"; }
   wmclass=$(sed -n 's/^StartupWMClass=//p' "$HOME/.local/share/applications/vmb-$NAME-site-e2e-site.desktop")
   npids=""
