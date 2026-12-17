@@ -4,6 +4,7 @@
 # (libvirt user session). CI runs it in a Fedora container (.github/workflows/e2e.yml);
 # locally: tests/e2e.sh [extra vm-browser.sh options]. It removes its VM at the end.
 set -euo pipefail
+trap 'echo "E2E stopped at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(dirname "$0")/.."
 NAME=${E2E_NAME:-vmb-e2e-$$}
 export LIBVIRT_DEFAULT_URI=qemu:///session
@@ -248,8 +249,8 @@ GUEST
   nlaunch() {   # nlaunch PACKAGE WHO: opens the page in that browser and waits for its notification and its withdrawal
     local n
     PATH="$N/bin:$PATH" VMB_KEEP_RUNNING=1 "$HOME/.local/bin/vmb-$NAME-$1" "http://localhost:8000/n.html?who=$2" > "$N/$2.log" 2>&1 & npids+=" $!"
-    for _ in $(seq 1 90); do n=$(grep -n "|Title of $2|" "$N/calls" | head -1 | cut -d: -f1); [ -z "$n" ] || break; sleep 2; done
-    [ -n "$n" ] || { cat "$N/calls" >&2; tail -20 "$N/$2.log" >&2; fail "no notification of $2 on the desktop"; }
+    for _ in $(seq 1 90); do n=$(grep -n "|Title of $2|" "$N/calls" | head -1 | cut -d: -f1) || true; [ -z "$n" ] || break; sleep 2; done
+    [ -n "$n" ] || { cat "$N/calls" >&2; tail -20 "$N/$2.log" >&2; "${SSH[@]}" 'pgrep -af "[n]otifyd|[f]irefox|[c]hrom" | cut -c1-160 | head -15; busctl --user list 2>&1 | grep -i notif; curl -sI http://localhost:8000/n.html | head -1' >&2 || true; fail "no notification of $2 on the desktop"; }
     sed -n "${n}p" "$N/calls"
     sed -n "${n}p" "$N/calls" | grep -qF "|--hint=string:desktop-entry:vmb-$NAME-$1|" || fail "the notification of $2 is not shown under its launcher"
     sed -n "${n}p" "$N/calls" | grep -q '|[^|]*‹b›bold‹/b› ＆ more|$' || fail "the notification of $2 is not shown as plain text"
