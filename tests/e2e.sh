@@ -216,10 +216,10 @@ kill "$s45" 2>/dev/null || true; rm -f "$R45/session.$s45"
 grep -q "because a browser is open" "$XDG_RUNTIME_DIR/run45.log" || fail "the run does not say why the VM still runs"
 pass "a run of the script shuts the VM down when no browser is open, and leaves it alone when one is (#45)"
 
-# #48: the VM has been restarted since its setup, so its compressed swap must be in use now.
+# #48: the compressed swap must be in use, also after a run of the script on a running VM.
 zram=$("${ASSH[@]}" 'swapon --show=NAME,SIZE --noheadings') || true
-grep -q zram <<< "$zram" || { "${ASSH[@]}" 'uname -r; modinfo -n zram; systemctl status systemd-zram-setup@zram0.service --no-pager; cat /etc/systemd/zram-generator.conf; sudo journalctl -b --no-pager | grep -i zram | tail -20' >&2 || true; fail "the VM has no zram swap after a restart"; }
-pass "the VM's zram swap is active after a restart: $zram"
+grep -q zram <<< "$zram" || { "${ASSH[@]}" 'uname -r; modinfo -n zram; systemctl status systemd-zram-setup@zram0.service --no-pager; cat /etc/systemd/zram-generator.conf; sudo journalctl -b --no-pager | grep -i zram | head -40' >&2 || true; fail "the VM has no zram swap"; }
+pass "the VM's zram swap is in use: $zram"
 
 # --notify (#30): a page's notification in the VM's Firefox and Chromium reaches the desktop under
 # the launcher of the browser that sent it, as plain text, and goes away when the page closes it.
