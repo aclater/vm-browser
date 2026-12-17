@@ -17,7 +17,7 @@ The browser and anything it installs stay inside the VM: root services, kernel h
 
 ## Quick start
 
-You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 4 GB of free memory and 5 GB of free disk space. On RHEL, every package comes from the standard BaseOS and AppStream repositories.
+You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 8 GB of free memory (the VM's default size, see [Memory](#memory)) and 5 GB of free disk space. On RHEL, every package comes from the standard BaseOS and AppStream repositories.
 
 1. Install the packages and get the script:
 
@@ -47,6 +47,7 @@ You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 4 GB of free mem
 | Enforce the network limits outside the VM | [Isolated VMs](#isolated-vms) |
 | Hear the VM's browsers, or use a microphone in them | [Sound](#sound) |
 | Use a camera in the VM's browsers | [Camera](#camera) |
+| Stop a VM from freezing in a video call, or give it more memory | [Memory](#memory) |
 | Remove a VM | [Daily use](#daily-use) |
 
 ## Usage
@@ -93,7 +94,7 @@ The script registers the VM with the key.
 | `--rpm FILE` | — | Install a browser from a local RPM (repeatable) |
 | `--name NAME` | `<os><version>-browsers` | VM name (letters, digits and hyphens); use different names for separate VMs |
 | `--port N` | first free from 2230 | Local SSH port |
-| `--memory GiB` / `--cpus N` / `--disk SIZE` | 4 / 4 / 12G | VM size (the disk is thin-provisioned) |
+| `--memory GiB` / `--cpus N` / `--disk SIZE` | 8 / 4 / 12G | VM size (the disk is thin-provisioned). `--memory` also resizes an existing VM (see [Memory](#memory)) |
 | `--lan` | off | Let the VM reach your local network. Your desktop's loopback and its own addresses stay blocked. Applies to this run: a later run without it blocks the LAN again |
 | `--isolate` | off | Enforce the network limits on your desktop, outside the VM: internet only (see [Isolated VMs](#isolated-vms)). Stays on for later runs |
 | `--allow-port LIST` | — | With `--isolate`: ports the VM may also reach on local-network addresses, such as `22` or `22,8443/tcp,5353/udp` (TCP unless `/udp`). Repeatable. A later run with `--allow-port` replaces the list |
@@ -103,6 +104,7 @@ The script registers the VM with the key.
 | `--audio off\|out\|duplex` | `off` | Sound for the VM's browsers through your desktop's PipeWire: playback only, or playback and microphone (see [Sound](#sound)). Stays for later runs |
 | `--camera auto\|ID\|off` | `off` | Hand one USB camera of your desktop to the VM while it runs: `auto` finds it, or name it by its USB ID such as `046d:085c` (see [Camera](#camera)). Stays for later runs |
 | `--update` | — | Install the guest's updates now. Needs no browser |
+| `--diagnose` | — | Print the running VM's memory state: `free`, swap, the kernel's memory-pressure counters, memory messages from the journal (see [Memory](#memory)). Changes nothing |
 
 ## Daily use
 
@@ -131,6 +133,18 @@ By default a VM keeps its disk, so anything that compromises it stays until you 
 - **Script runs** (adding a browser, `--update`, `--lan`, `--isolate`) change the installed system. They need the VM shut off with no browser open, and launchers refuse to start until the run has finished. If a run fails, its changes are discarded. If it is interrupted while saving them into the installed system, launchers refuse to start until the next run (for example `--update`) has finished the save.
 - **An existing VM** made disposable keeps its current disk as the installed system, including anything a past session left there. To start clean, remove the VM and create it again with `--disposable`.
 - `--persistent` makes the VM keep its disk again.
+
+## Memory
+
+A VM with too little memory does not crash: it slows to a stop and stops answering, and some minutes later the display link hangs up and every browser window closes with it, which looks as if the VM had died. Video calls are the usual trigger. In one case a call with several tabs left the browser's processes holding about 4.5 GiB, which a VM of 6 GiB without swap could not carry. So:
+
+- **Size:** new VMs get 8 GiB (`--memory GiB` for another size). Plan on 8 GiB for a call with a few tabs, and more (12 or 16) for many tabs or several calls; your desktop only lends the memory while the VM runs, and the VM shuts down when the last browser closes.
+- **Changing an existing VM:** `./vm-browser.sh --name <vm> --memory 12`. The VM is shut down (so no browser may be open), its stored definition is changed and it boots again with the new size: the size only ever takes effect at a full boot, never from a saved state, so a memory state saved by libvirt is dropped. Nothing else changes.
+- **Swap in the VM:** the VM gets compressed swap in RAM (zram, through `zram-generator`, half of the VM's RAM), so a memory spike makes the VM slower instead of freezing it. Every run of the script sets this up, so an existing VM gets it from its next run, for example `./vm-browser.sh --name <vm> --update`. If the guest can't install the package, the script says so and goes on.
+- **Dropped link:** the launcher's SSH connection to the VM has a keepalive (every 15 s, given up after 12 missed answers, 3 minutes), and when a session of at least 20 seconds ends because the link dropped, the launcher shows a notification: the VM no longer answers (out of memory is the usual cause), or the link dropped and the VM answers again. waypipe can't reconnect after a hang-up (its log says "no reconnection link"), so the windows are closed either way; start the browser again.
+- **Low memory:** when the VM starts and then every 30 seconds while a browser is open, the launcher reads the VM's available memory. Under 512 MiB or 5% it shows a notification, once per low spell. Close tabs or the call, or give the VM more memory.
+- **After the fact:** `./vm-browser.sh --name <vm> --diagnose` prints the running VM's `free -m`, swap, the kernel's memory-pressure counters since boot (fast-growing `allocstall*` and `pgscan_direct` with `pswpin`/`pswpout` at zero mean it was thrashing; `oom_kill` counts killed processes), the biggest processes and memory messages from the journal, this boot and the previous one. The browser's own account can't read the journal, the admin account can. The launcher shuts the VM down when the last window closes, so run it while the VM is up: open a browser, then run it, and it still shows the previous boot's messages. A disposable VM loses its journal with each session.
+- **Not done:** `systemd-oomd` or a similar guard that kills one tab before the guest stalls, and a larger default when the desktop has more memory, are not part of this.
 
 ## Isolated VMs
 
@@ -240,12 +254,13 @@ A VM has no camera by default. `--camera` hands it one USB camera of your deskto
 - **Automatic updates** use `dnf5-automatic` on Fedora and `dnf-automatic` on RHEL. Because the VM is off while no browser is open, a daily run it missed happens within an hour of its next start, or the moment your desktop wakes if the VM was open while it slept. Updates never restart the VM themselves: a restart would close your browsers. An update that needs a restart (a new kernel, a new C library) takes effect the next time the VM starts, which is after you have closed its last browser. So it waits as long as you keep a browser of that VM open, with no upper limit: close the VM's browsers now and then, at least after a day's work. With `VMB_KEEP_RUNNING=1` the launcher restarts the VM when its last browser closes, if it needs it.
 - **A VM that is restarting or shutting down** when you open a browser is waited for, up to 15 minutes, with a desktop notification saying so; the browser opens when the VM is back. If the VM can't be reached at all, a notification says that too.
 - **VMs made by an older version** restarted themselves five minutes after such an update, closing the open browsers. Run `./vm-browser.sh --name <vm> --update` once (with the VM's browsers closed) to give an existing VM the new setting and new launchers.
+- **Memory:** see [Memory](#memory) for the VM's size, its swap, what happens when the link drops and `--diagnose`.
 - **The guest's journal** is kept across restarts, at most 100 MB, so `sudo journalctl -b -1` in the admin shell shows what happened before the last restart.
 - **Display:** the browser renders on the VM's CPU, since there's no GPU passthrough. That's fine for documents and web apps, but not for games or heavy video.
 
 ## Testing
 
-Every pull request that changes the script runs ShellCheck, 333 unit checks that need no VM, and an end-to-end test that builds a real Fedora VM on GitHub's runner. [TESTING.md](TESTING.md) lists what was tested on a desktop and on the runner, with dates and results.
+Every pull request that changes the script runs ShellCheck, 367 unit checks that need no VM, and an end-to-end test that builds a real Fedora VM on GitHub's runner. [TESTING.md](TESTING.md) lists what was tested on a desktop and on the runner, with dates and results.
 
 ## Security and contributing
 
