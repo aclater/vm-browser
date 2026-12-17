@@ -47,6 +47,7 @@ You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 8 GB of free mem
 | Enforce the network limits outside the VM | [Isolated VMs](#isolated-vms) |
 | Hear the VM's browsers, or use a microphone in them | [Sound](#sound) |
 | Use a camera in the VM's browsers | [Camera](#camera) |
+| See the browsers' notifications on your desktop | [Notifications](#notifications) |
 | Stop a VM from freezing in a video call, or give it more memory | [Memory](#memory) |
 | Remove a VM | [Daily use](#daily-use) |
 
@@ -103,6 +104,7 @@ The script registers the VM with the key.
 | `--persistent` | on | Keep the VM's disk between sessions again |
 | `--audio off\|out\|duplex` | `off` | Sound for the VM's browsers through your desktop's PipeWire: playback only, or playback and microphone (see [Sound](#sound)). Stays for later runs |
 | `--camera auto\|ID\|off` | `off` | Hand one USB camera of your desktop to the VM while it runs: `auto` finds it, or name it by its USB ID such as `046d:085c` (see [Camera](#camera)). Stays for later runs |
+| `--notify off\|generic\|text` | `off` | Show the browsers' notifications on your desktop (see [Notifications](#notifications)). Stays for later runs |
 | `--update` | — | Install the guest's updates now. Needs no browser |
 | `--diagnose` | — | Print the running VM's memory state: `free`, swap, the kernel's memory-pressure counters, memory messages from the journal (see [Memory](#memory)). Changes nothing |
 
@@ -134,6 +136,31 @@ By default a VM keeps its disk, so anything that compromises it stays until you 
 - **Script runs** (adding a browser, `--update`, `--lan`, `--isolate`) change the installed system. They need the VM shut off with no browser open, and launchers refuse to start until the run has finished. If a run fails, its changes are discarded. If it is interrupted while saving them into the installed system, launchers refuse to start until the next run (for example `--update`) has finished the save.
 - **An existing VM** made disposable keeps its current disk as the installed system, including anything a past session left there. To start clean, remove the VM and create it again with `--disposable`.
 - `--persistent` makes the VM keep its disk again.
+
+## Notifications
+
+A browser in the VM can't show a notification on its own: the VM has no notification service. With `--notify`, a small service in the VM takes what the browser sends, the launcher reads it over its SSH connection and shows each notification on your desktop under the launcher's own desktop entry. The desktop lists it with the launcher's icon, and docks that show unread counts can badge that icon.
+
+```
+./vm-browser.sh --name personal --notify generic firefox   # when creating the VM
+./vm-browser.sh --name personal --notify text              # on any later run
+./vm-browser.sh --name personal --notify off               # back to the default
+```
+
+| Mode | What your desktop shows | What the VM can make it show |
+|---|---|---|
+| `off` (default) | Nothing | Nothing. No notification service runs in the VM |
+| `generic` | A fixed line, "New notification", under the launcher's name | That a notification happened, and when |
+| `text` | The notification's own title (80 bytes) and body (300 bytes), cleaned | Any text of that size. A compromised browser can show misleading text, such as a fake security warning, under the launcher's name and icon |
+
+- **Applied on the desktop:** the mode is kept in `~/.local/share/vm-browser/<vm>/notify.mode` and written into each launcher, so nothing in the VM can change it. Launchers are written again on every run.
+- **Guest text is hostile:** control characters, markup characters, invisible direction marks and invalid UTF-8 are removed, escaped text is shown as plain text, all of it is capped, and at most 10 new notifications are shown per 10 seconds and 200 are tracked at once. Markup, images, links, sounds and action buttons are never passed on.
+- **Withdrawals** are forwarded: a notification the site retracts goes away on the desktop, so counts stay right.
+- **No site filter here:** the browser's own per-site permission decides what notifies, and your desktop's notification settings decide how it is shown.
+- **Needs** `notify-send` (libnotify) and `gdbus` on the desktop. The VM installs `python3-gobject-base` on the run that turns it on.
+- **Several browsers open in one VM:** each notification is shown under the launcher of the browser that sent it. The VM says which one that was, so a compromised browser can only pass its notifications off as another browser's of the same VM.
+- **A click** on a notification does what your desktop does with the launcher's entry. It is not passed on to the site.
+- **Tested with** Firefox and Chromium on Fedora. Prisma Access Browser is not tested, and its managed policy may restrict notifications.
 
 ## Memory
 

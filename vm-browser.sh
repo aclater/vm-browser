@@ -56,6 +56,9 @@ Options:
                        the camera goes with it. Needs a udev rule on this desktop,
                        which the script prints. Kept for later runs. The VM must have
                        no browser open
+  --notify MODE        Show the browsers' notifications on this desktop: off (the default),
+                       generic (a fixed line, no text from the VM) or text (the
+                       notification's own title and body, cleaned). Kept for later runs
   --update             Install the guest's updates now (for a disposable VM: into its
                        installed system). Needs no browser
   --diagnose           Print the memory state of the running VM (free, swap, the kernel's
@@ -66,7 +69,7 @@ EOF
 }
 
 OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=8 MEM_SET="" CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 DIAGNOSE=0 ISOLATE="" ALLOW_PORTS="" ALLOW_SET="" AUDIO=""
-BROWSERS=() RPMS=() AUDIO_SET="" CAMERA="" CAMERA_SET=""
+BROWSERS=() RPMS=() AUDIO_SET="" CAMERA="" CAMERA_SET="" NOTIFY=""
 parse_args() {
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -78,6 +81,7 @@ while [ $# -gt 0 ]; do
     --allow-port) ALLOW_PORTS+="${ALLOW_PORTS:+,}${2:-}"; ALLOW_SET=1; shift 2;;
     --audio) AUDIO=${2:-}; AUDIO_SET=1; shift 2;;
     --camera) CAMERA=${2:-}; CAMERA_SET=1; shift 2;;
+    --notify) [ $# -ge 2 ] && [ -n "$2" ] || die "--notify: off, generic or text"; NOTIFY=$2; shift 2;;
     --disposable) DISPOSABLE=1; shift;; --persistent) DISPOSABLE=0; shift;; --update) UPDATE=1; shift;; --diagnose) DIAGNOSE=1; shift;;
     chrome|chromium|brave|firefox|prisma) BROWSERS+=("$1"); shift;;
     *) echo "Unknown argument: $1"; usage; exit 1;;
@@ -85,8 +89,8 @@ while [ $# -gt 0 ]; do
 done
 case "$OS" in fedora) VER=${VER:-44};; rhel) VER=${VER:-10};; *) echo "--os must be fedora or rhel"; exit 1;; esac
 NAME=${NAME:-$OS$VER-browsers}
-[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ "$DIAGNOSE" = 1 ] || [ -n "$MEM_SET" ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] \
-  || { echo "Choose at least one browser or --rpm (or --update, --diagnose, --memory, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio, --camera for an existing VM)."; usage; exit 1; }
+[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ "$DIAGNOSE" = 1 ] || [ -n "$MEM_SET" ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] || [ -n "$NOTIFY" ] \
+  || { echo "Choose at least one browser or --rpm (or --update, --diagnose, --memory, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio, --camera, --notify for an existing VM)."; usage; exit 1; }
 check_options
 }
 
@@ -102,6 +106,7 @@ check_options() {
   [ "$ISOLATE" != 1 ] || [ "$LAN" = 0 ] || die "--isolate and --lan exclude each other; name single ports with --allow-port"
   [ -z "$AUDIO_SET" ] || is_audio_mode "$AUDIO" || die "--audio: off, out or duplex"
   [ -z "$CAMERA_SET" ] || [ "$CAMERA" = off ] || [ "$CAMERA" = auto ] || is_usb_id "$CAMERA" || die "--camera: auto, a USB ID as lsusb prints it (for example 046d:085c), or off"
+  [ -z "$NOTIFY" ] || [[ $NOTIFY =~ ^(off|generic|text)$ ]] || die "--notify: off, generic or text"
   ALLOW_TCP="" ALLOW_UDP=""
   [ -z "$ALLOW_SET" ] || split_ports "$ALLOW_PORTS" || die "--allow-port: ports from 1 to 65535, such as 22 or 22,8443/tcp,5353/udp"
 }
@@ -1443,6 +1448,15 @@ safe_word() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && ${#1} -le 100 ]]; }
 # with \ " ` $ escaped by a backslash).
 desktop_quote() { local q=${1//\\/\\\\}; q=${q//\"/\\\"}; q=${q//\`/\\\`}; q=${q//\$/\\\$}; printf '"%s"' "$q"; }
 
+# notify_map DESKTOP-ID NAME WORD...: the line per WORD in $DIR/notify.map by which notify_target
+# finds this launcher: WORD, DESKTOP-ID and NAME, separated by tabs. All three are clean here.
+notify_map() {
+  local id=$1 name=$2 w; shift 2
+  { [ ! -f "$DIR/notify.map" ] || awk -F'\t' -v id="$id" '$2 != id' "$DIR/notify.map"
+    for w in "$@"; do printf '%s\t%s\t%s\n' "${w,,}" "$id" "$name"; done | sort -u; } > "$DIR/notify.map.new"
+  mv -f "$DIR/notify.map.new" "$DIR/notify.map"
+}
+
 # write_launcher PKG NAME EXE ICON-FILE WM: writes the launcher script and the menu entry from
 # validated values. EXE is refused unless it is a plain path; NAME is cleaned; WM falls back to
 # EXE's file name.
@@ -1458,6 +1472,8 @@ write_launcher() {
     echo '#!/bin/bash'
     echo "# vm-browser launcher. Generated; rerun vm-browser.sh to change it."
     printf 'VM=%q DIR=%q KEY=%q KH=%q PORT=%q EXE=%q\n' "$NAME" "$DIR" "$BKEYF" "$KH" "$PORT" "$exe"
+    printf 'NOTIFY=%q APP=%q DID=%q\n' "${NOTIFY:-off}" "$name ($(printf '%s' "$NAME" | clean_text))" "$id"
+    declare -f notify_clean notify_target notify_relay
     cat <<'LAUNCHER'
 export LIBVIRT_DEFAULT_URI=qemu:///session
 # ServerAlive*: a VM that stops answering ends the connection (and with it the windows) after
@@ -1577,7 +1593,7 @@ CMD="sh -c $(printf %q "$PREP") sh $EXE"; [ $# -eq 0 ] || CMD+=$(printf ' %q' "$
 # checked here, on the desktop, by a short-lived local waypipe client, never from what comes
 # back over the connection to the VM, so the VM can't talk the launcher out of it.
 SECCTX=()
-probe=$(mktemp -d); trap 'rm -rf "$probe"' EXIT
+probe=$(mktemp -d); trap 'rm -rf "$probe"; kill $mw $spid $rpid 2>/dev/null' EXIT   # the last three: started below
 waypipe --secctx "vm-browser.$VM" -s "$probe/s" client 2>/dev/null 9>&- & pp=$!
 for i in $(seq 1 60); do   # up to 3 s; on GNOME it fails within milliseconds
   kill -0 "$pp" 2>/dev/null || break
@@ -1613,9 +1629,17 @@ memwatch() {   # $1: 0 when the check above found memory low (already told)
 }
 low_mem; first=$?; [ $first -ne 0 ] || mem_note
 memwatch $first 9>&- & mw=$!
+# Notifications (--notify): the VM's notification service runs for as long as this launcher
+# does, and notify_relay shows what it sends. The mode is fixed here, not read from the VM.
+if [ "$NOTIFY" != off ] && command -v notify-send >/dev/null; then
+  exec 8< <(exec "${SSH[@]}" 'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus exec /usr/local/bin/vm-browser-notifyd' 2>/dev/null </dev/null 9>&-); spid=$!
+  notify_relay "$NOTIFY" "$APP" "$DID" <&8 9>&- & rpid=$!
+  exec 8<&-
+fi
 began=$SECONDS
 waypipe "${SECCTX[@]}" --no-gpu "${SSH[@]}" "$CMD" 9>&-; rc=$?
 kill "$mw" 2>/dev/null; wait "$mw" 2>/dev/null
+[ -z "$spid" ] || { kill "$spid" "$rpid" 2>/dev/null; wait "$rpid" 2>/dev/null; }
 # A browser that ends with an error (a crash, not a normal close) is reported once, so it doesn't
 # look like a silent shutdown. 255 is ssh's own failure: the VM could not be reached.
 # A session of at least 20 s (VMB_DROP_MIN) whose display link then dropped is told apart: a VM that is running
@@ -1690,6 +1714,7 @@ LAUNCHER
     echo 'Categories=Network;WebBrowser;'
     echo "StartupWMClass=$wm"
   } > "$HOME/.local/share/applications/$id.desktop"
+  notify_map "$id" "$name ($(printf '%s' "$NAME" | clean_text))" "$pkg" "$wm" "$(basename "$exe")"
   echo "Launcher: '$name ($NAME)' in your app menu ($bin)"
 }
 
@@ -1734,6 +1759,175 @@ EOF
   gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 }
 
+# ---------- notifications (--notify) ----------
+# A small service in the VM owns org.freedesktop.Notifications for the browser user and prints
+# one line per event on stdout; the launcher reads them over its SSH connection and shows them
+# with notify-send under the launcher's own desktop entry. The VM's lines are hostile input:
+# notify_relay (below) checks every field, cleans and caps the text, rate limits, and passes on
+# no markup, image, link, sound or action. The mode is kept on the desktop ($DIR/notify.mode)
+# and written into each launcher, so nothing in the VM can change it.
+#
+# Line format, fields separated by one space: "notify ID TITLE BODY APP" or "close ID" (ID is a
+# number, the others are base64, "-" for empty; APP is the sender's desktop entry and name, one per
+# line), and "ping" now and then.
+#
+# What the browsers need from the service (seen with Firefox 161 and Chromium, #30): they send
+# nothing to one that doesn't offer "actions" and markup, so it offers them and drops what comes.
+# Because of the markup the body arrives escaped (&lt;), which notify_clean undoes.
+#
+# One service runs per VM at a time: with several launchers open, the next one waits in D-Bus's
+# queue for the name and takes over when the first closes. Whichever runs, a notification is shown
+# under the launcher of the browser it names ($DIR/notify.map, written with the launchers).
+NOTIFYD=/usr/local/bin/vm-browser-notifyd
+notifyd_source() {
+  cat <<'PYEOF'
+#!/usr/bin/python3
+# vm-browser: notification service for the browser user. Prints events on stdout (see vm-browser.sh).
+import base64, sys
+from gi.repository import Gio, GLib
+
+XML = """<node><interface name="org.freedesktop.Notifications">
+<method name="GetCapabilities"><arg direction="out" type="as"/></method>
+<method name="Notify"><arg direction="in" type="s"/><arg direction="in" type="u"/><arg direction="in" type="s"/>
+<arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="in" type="as"/>
+<arg direction="in" type="a{sv}"/><arg direction="in" type="i"/><arg direction="out" type="u"/></method>
+<method name="CloseNotification"><arg direction="in" type="u"/></method>
+<method name="GetServerInformation"><arg direction="out" type="s"/><arg direction="out" type="s"/>
+<arg direction="out" type="s"/><arg direction="out" type="s"/></method>
+<signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal>
+</interface></node>"""
+PATH, IFACE = "/org/freedesktop/Notifications", "org.freedesktop.Notifications"
+live, state = set(), {"next": 1}
+loop = GLib.MainLoop()
+
+def out(line):
+    try:
+        sys.stdout.write(line + "\n"); sys.stdout.flush()
+    except OSError:
+        loop.quit()
+    return True
+
+def enc(text, cap):
+    b = text.encode("utf-8", "replace")[:cap]
+    return base64.b64encode(b).decode() if b else "-"
+
+def on_call(conn, sender, path, iface, method, params, inv):
+    if method == "GetCapabilities":
+        inv.return_value(GLib.Variant("(as)", (["actions", "body", "body-markup", "icon-static", "persistence"],)))
+    elif method == "GetServerInformation":
+        inv.return_value(GLib.Variant("(ssss)", ("vm-browser", "vm-browser", "1", "1.2")))
+    elif method == "Notify":
+        app, rid, _icon, title, body, _actions, hints = params.unpack()[:7]
+        app = "%s\n%s" % (hints.get("desktop-entry", ""), app)
+        if rid in live:
+            nid = rid
+        else:
+            nid = state["next"]; state["next"] += 1; live.add(nid)
+        out("notify %d %s %s %s" % (nid, enc(title, 300), enc(body, 900), enc(app, 100)))
+        inv.return_value(GLib.Variant("(u)", (nid,)))
+    elif method == "CloseNotification":
+        nid = params.unpack()[0]
+        if nid in live:
+            live.discard(nid)
+            out("close %d" % nid)
+            conn.emit_signal(None, PATH, IFACE, "NotificationClosed", GLib.Variant("(uu)", (nid, 3)))
+        inv.return_value(None)
+
+def on_bus(conn, name):
+    conn.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], on_call, None, None)
+
+# With the name taken by another launcher's service, this one waits in the queue for it (then
+# "lost" is called with a connection); without a connection there is nothing to wait for.
+Gio.bus_own_name(Gio.BusType.SESSION, IFACE, Gio.BusNameOwnerFlags.NONE,
+    on_bus, None, lambda c, n: None if c else loop.quit())
+GLib.timeout_add_seconds(5, lambda: out("ping"))   # a dead connection shows as a failed write
+loop.run()
+PYEOF
+}
+
+# setup_notify: installs the service in the VM (only when a launcher will use it).
+setup_notify() {
+  [ "$NOTIFY" != off ] || return 0
+  guest_has 'rpm -q python3 python3-gobject-base' || slow_step "Notifications: installing python3-gobject-base in the VM"
+  { echo 'rpm -q python3 python3-gobject-base >/dev/null 2>&1 || dnf -y -q install python3 python3-gobject-base'
+    printf 'cat > %s <<'"'"'PYEOF'"'"'\n' "$NOTIFYD"; notifyd_source
+    echo PYEOF
+    printf 'chmod 755 %s; restorecon %s 2>/dev/null || true\n' "$NOTIFYD" "$NOTIFYD"; } | vmsh
+}
+
+# notify_clean MAX: text from the VM on stdin: one line of valid UTF-8, tags removed, escaped
+# characters (&lt;) turned back, then no control or invisible direction characters and no markup
+# characters, at most MAX bytes. The removing comes last, so nothing escaped gets past it.
+notify_clean() {
+  iconv -f UTF-8 -t UTF-8 -c 2>/dev/null | LC_ALL=C tr '\n\t' '  ' \
+    | LC_ALL=C sed -e 's/<[^<>]*>//g' -e 's/&lt;/\xe2\x80\xb9/g' -e 's/&gt;/\xe2\x80\xba/g' -e 's/&quot;/"/g' \
+        -e "s/&#39;/'/g" -e "s/&apos;/'/g" -e 's/&amp;/\&/g' -e 's/   */ /g' \
+    | LC_ALL=C tr -d '\000-\037\177<>' \
+    | LC_ALL=C sed -e 's/\xc2[\x80-\x9f]//g' -e 's/\xe2\x80[\x8b-\x8f\xa8-\xae]//g' -e 's/\xe2\x81[\xa0-\xa9]//g' \
+        -e 's/\xef\xbb\xbf//g' -e 's/&/\xef\xbc\x86/g' \
+    | head -c "$1" | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null
+}
+
+# notify_target APP-FIELD: sets app and did (of notify_relay) to the launcher of the browser that
+# the VM says sent the notification, if $DIR/notify.map has it. What the VM says is only compared
+# with the map's entries: a false claim moves a notification to another launcher of the same VM.
+notify_target() {
+  local words key d n
+  [ "$1" != - ] && [ -r "$DIR/notify.map" ] || return 0
+  words=$(printf '%s' "$1" | base64 -d 2>/dev/null | LC_ALL=C tr -d '\000' | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  while IFS=$'\t' read -r key d n; do
+    if grep -qxF -- "$key" <<< "$words"; then app=$n did=$d; return 0; fi
+  done < "$DIR/notify.map"
+}
+# notify_relay MODE APP DESKTOP-ID: reads the VM's event lines on stdin and shows them with
+# notify-send under DESKTOP-ID (the launcher's .desktop file, without ".desktop"). Fixed limits:
+# lines of 2000 characters, 10 new notifications per 10 seconds (VMB_NOTIFY_RATE), 200 open ones.
+notify_relay() {
+  local mode=$1 own_app=$2 own_did=$3 app did line chunk kind id t b a extra title body d
+  local -A map=()
+  local -i cnt=0 start=$SECONDS
+  local -a args
+  while :; do
+    IFS= read -r -n 2000 line || [ -n "$line" ] || break
+    if [ "${#line}" -ge 2000 ]; then
+      while IFS= read -r -n 2000 chunk && [ "${#chunk}" -ge 2000 ]; do :; done
+      continue
+    fi
+    kind="" id="" t="" b="" a="" extra=""
+    read -r kind id t b a extra <<< "$line" || true
+    [[ $id =~ ^[0-9]{1,9}$ ]] || continue
+    case "$kind" in
+      notify)
+        [ -z "$extra" ] || continue
+        [[ $t =~ ^(-|[A-Za-z0-9+/]{0,600}={0,2})$ && $b =~ ^(-|[A-Za-z0-9+/]{0,1400}={0,2})$ && $a =~ ^(-|[A-Za-z0-9+/]{0,200}={0,2})$ ]] || continue
+        [ -n "${map[$id]:-}" ] || [ "${#map[@]}" -lt "${VMB_NOTIFY_MAX:-200}" ] || continue
+        if [ $((SECONDS - start)) -ge 10 ]; then start=$SECONDS cnt=0; fi
+        [ "$cnt" -lt "${VMB_NOTIFY_RATE:-10}" ] || continue
+        cnt+=1
+        title="New notification" body=""
+        if [ "$mode" = text ]; then
+          title="" body=""
+          [ "$t" = - ] || title=$(printf '%s' "$t" | base64 -d 2>/dev/null | notify_clean 80)
+          [ "$b" = - ] || body=$(printf '%s' "$b" | base64 -d 2>/dev/null | notify_clean 300)
+          [ -n "$title" ] || title="Notification"
+        fi
+        app=$own_app did=$own_did; notify_target "$a"
+        args=(-a "$app" -p "--hint=string:desktop-entry:$did")
+        [ -z "${map[$id]:-}" ] || args+=(-r "${map[$id]}")
+        args+=(-- "$title"); [ -z "$body" ] || args+=("$body")
+        d=$(notify-send "${args[@]}" 2>/dev/null) || continue
+        [[ $d =~ ^[0-9]{1,10}$ ]] && map[$id]=$d
+        ;;
+      close)
+        [ -n "${map[$id]:-}" ] || continue
+        gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+          --method org.freedesktop.Notifications.CloseNotification "${map[$id]}" >/dev/null 2>&1 || true
+        unset "map[$id]"
+        ;;
+    esac
+  done
+}
+
 # ---------- main ----------
 main() {
   parse_args "$@"
@@ -1742,6 +1936,9 @@ main() {
     virsh dominfo "$NAME" >/dev/null 2>&1 || die "VM $NAME doesn't exist"
     diagnose; return 0
   fi
+  # --notify is kept on the desktop; a run without it keeps the mode of the earlier runs.
+  [ -n "$NOTIFY" ] || NOTIFY=$(cat "$DIR/notify.mode" 2>/dev/null || true)
+  [[ $NOTIFY =~ ^(off|generic|text)$ ]] || NOTIFY=off
   [ "$CAMERA" != auto ] || pick_camera
   if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
     [ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || die "VM $NAME doesn't exist yet; name a browser or --rpm to create it"
@@ -1770,8 +1967,10 @@ main() {
   setup_zram
   setup_audio
   setup_camera
+  setup_notify
   setup_updates
   warn_mixing
+  printf '%s\n' "$NOTIFY" > "$DIR/notify.mode"
   local made=() have=() p
   for b in "${BROWSERS[@]}"; do install_browser "$b"; made+=("$PKG"); done
   for r in "${RPMS[@]}"; do install_rpm "$r"; made+=("$PKG"); done
@@ -1787,6 +1986,7 @@ main() {
   end_run
   [ "$(audio_mode)" = off ] || echo "Sound: $(audio_mode) (through this desktop's PipeWire, as the stream 'vm-browser $NAME')"
   [ "$(camera_id)" = off ] || echo "Camera: USB device $(camera_id), the VM's while the VM runs"
+  [ "$NOTIFY" = off ] || echo "Notifications: $NOTIFY"
   if is_disposable; then
     log "Done. VM $NAME is disposable and shut off: each session starts from its installed system ($used; file $(du -h "$DIR/base.qcow2" | cut -f1))"
   else

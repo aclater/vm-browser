@@ -216,6 +216,54 @@ kill "$s45" 2>/dev/null || true; rm -f "$R45/session.$s45"
 grep -q "because a browser is open" "$XDG_RUNTIME_DIR/run45.log" || fail "the run does not say why the VM still runs"
 pass "a run of the script shuts the VM down when no browser is open, and leaves it alone when one is (#45)"
 
+# --notify (#30): a page's notification in the VM's Firefox and Chromium reaches the desktop under
+# the launcher of the browser that sent it, as plain text, and goes away when the page closes it.
+# notify-send and gdbus are stubs that write down how they were called. Both browsers are open at
+# once for the second one, so Firefox's launcher relays what Chromium sends.
+if [ -n "${E2E_SWAY:-}" ]; then
+  N="$XDG_RUNTIME_DIR/notify"; mkdir -p "$N/bin"; : > "$N/calls"
+  printf '#!/bin/bash\nprintf "%%s|" notify-send "$@" >> "%s/calls"; echo >> "%s/calls"; wc -l < "%s/calls"\n' "$N" "$N" "$N" > "$N/bin/notify-send"
+  printf '#!/bin/bash\nprintf "%%s|" gdbus "$@" >> "%s/calls"; echo >> "%s/calls"\n' "$N" "$N" > "$N/bin/gdbus"
+  chmod +x "$N/bin/notify-send" "$N/bin/gdbus"
+  VMB_KEEP_RUNNING=1 ./vm-browser.sh --name "$NAME" --notify text chromium > "$N/run.log" 2>&1 || { tail -20 "$N/run.log" >&2; fail "the run with --notify text failed"; }
+  [ "$(cat "$D/notify.mode")" = text ] || fail "--notify is not kept"
+  # The page may notify without asking (the browsers' own enterprise policies), as a user would allow it.
+  adm 'sudo bash -s' <<'GUEST' || fail "could not set the test's browser policies"
+mkdir -p /etc/firefox/policies /etc/chromium/policies/managed
+echo '{"policies":{"Permissions":{"Notifications":{"Allow":["http://localhost:8000"]}},"OverrideFirstRunPage":"","DisableTelemetry":true}}' > /etc/firefox/policies/policies.json
+echo '{"DefaultNotificationsSetting":1}' > /etc/chromium/policies/managed/e2e.json
+GUEST
+  "${SSH[@]}" 'mkdir -p ~/e2e && cat > ~/e2e/n.html' <<'GUEST'
+<!DOCTYPE html><title>n</title><script>
+const who = new URLSearchParams(location.search).get("who");
+setTimeout(() => { const n = new Notification("Title of " + who, {body: "<b>bold</b> & more"}); setTimeout(() => n.close(), 6000); }, 4000);
+</script>
+GUEST
+  "${SSH[@]}" 'cd ~/e2e && setsid python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null & sleep 1'
+  nlaunch() {   # nlaunch PACKAGE WHO: opens the page in that browser and waits for its notification and its withdrawal
+    local n
+    PATH="$N/bin:$PATH" VMB_KEEP_RUNNING=1 "$HOME/.local/bin/vmb-$NAME-$1" "http://localhost:8000/n.html?who=$2" > "$N/$2.log" 2>&1 & npids+=" $!"
+    for _ in $(seq 1 90); do n=$(grep -n "|Title of $2|" "$N/calls" | head -1 | cut -d: -f1); [ -z "$n" ] || break; sleep 2; done
+    [ -n "$n" ] || { cat "$N/calls" >&2; tail -20 "$N/$2.log" >&2; fail "no notification of $2 on the desktop"; }
+    sed -n "${n}p" "$N/calls"
+    sed -n "${n}p" "$N/calls" | grep -qF "|--hint=string:desktop-entry:vmb-$NAME-$1|" || fail "the notification of $2 is not shown under its launcher"
+    sed -n "${n}p" "$N/calls" | grep -q '|[^|]*‹b›bold‹/b› ＆ more|$' || fail "the notification of $2 is not shown as plain text"
+    for _ in $(seq 1 15); do grep -q "^gdbus|.*CloseNotification|$n|\$" "$N/calls" && return 0; sleep 2; done
+    cat "$N/calls" >&2; fail "the notification $2 withdrew stays on the desktop"
+  }
+  npids=""
+  nlaunch firefox ff
+  nlaunch chromium cr
+  pass "--notify text: notifications of Firefox and Chromium reach the desktop under their own launchers, as plain text, and are withdrawn"
+  # shellcheck disable=SC2086  # a list of process IDs
+  kill $npids 2>/dev/null || true
+  "${SSH[@]}" 'pkill firefox; pkill chromium; pkill -f "[h]ttp.server"; sleep 2; pgrep -f "[v]m-browser-notifyd"' && sleep 10
+  "${SSH[@]}" 'pgrep -f "[v]m-browser-notifyd" >/dev/null' && fail "the notification service runs on with no launcher open"
+  VMB_KEEP_RUNNING=1 ./vm-browser.sh --name "$NAME" --notify off > "$N/run.log" 2>&1 || fail "the run with --notify off failed"
+  grep -q '^NOTIFY=off ' "$L" || fail "--notify off is not in the launcher"
+  pass "the notification service ends with the launchers; --notify off is applied"
+fi
+
 # #33: a VM restored from a saved memory state wakes with a stale clock. The guest corrects it
 # from the desktop's clock device, and the launcher waits for that before it starts the browser.
 # Without the device in the guest (some nested setups) only the service is checked.
