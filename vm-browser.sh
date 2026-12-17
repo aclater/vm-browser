@@ -8,8 +8,9 @@ usage() { cat <<'EOF'
 Usage: vm-browser.sh [options] [BROWSER...]
 
 Browsers: chrome  chromium  brave  firefox  prisma
-  (run again with more browsers to add them to an existing VM. Browsers in one VM share
-   one account and can read each other's data: use --name for one VM per trust level)
+  (run again with more browsers to add them to an existing VM. Such a run never reinstalls
+   the VM, it only adds what is missing. Browsers in one VM share one account and can read
+   each other's data: use --name for one VM per trust level)
 
 Options:
   --os fedora|rhel     Distribution (default: fedora)
@@ -55,6 +56,14 @@ Options:
                        the camera goes with it. Needs a udev rule on this desktop,
                        which the script prints. Kept for later runs. The VM must have
                        no browser open
+  --notify MODE        Show the browsers' notifications on this desktop: off (the default),
+                       generic (a fixed line, no text from the VM) or text (the
+                       notification's own title and body, cleaned). Kept for later runs
+  --site NAME=URL      Give one web site its own entry in your app menu, with its own window,
+                       icon and notifications, e.g. --site "Chat=https://chat.example.com/".
+                       Needs a Chromium-based browser in the VM (the one named in this run,
+                       otherwise the first one installed). Repeatable; kept for later runs
+  --remove-site NAME   Remove that entry again. Repeatable
   --update             Install the guest's updates now (for a disposable VM: into its
                        installed system). Needs no browser
   --diagnose           Print the memory state of the running VM (free, swap, the kernel's
@@ -65,7 +74,7 @@ EOF
 }
 
 OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=8 MEM_SET="" CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 DIAGNOSE=0 ISOLATE="" ALLOW_PORTS="" ALLOW_SET="" AUDIO=""
-BROWSERS=() RPMS=() AUDIO_SET="" CAMERA="" CAMERA_SET=""
+BROWSERS=() RPMS=() AUDIO_SET="" CAMERA="" CAMERA_SET="" NOTIFY="" SITES=() DROP_SITES=()
 parse_args() {
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -77,6 +86,9 @@ while [ $# -gt 0 ]; do
     --allow-port) ALLOW_PORTS+="${ALLOW_PORTS:+,}${2:-}"; ALLOW_SET=1; shift 2;;
     --audio) AUDIO=${2:-}; AUDIO_SET=1; shift 2;;
     --camera) CAMERA=${2:-}; CAMERA_SET=1; shift 2;;
+    --site) [ $# -ge 2 ] || die "--site: NAME=URL"; SITES+=("$2"); shift 2;;
+    --remove-site) [ $# -ge 2 ] || die "--remove-site: the NAME of a site"; DROP_SITES+=("$2"); shift 2;;
+    --notify) [ $# -ge 2 ] && [ -n "$2" ] || die "--notify: off, generic or text"; NOTIFY=$2; shift 2;;
     --disposable) DISPOSABLE=1; shift;; --persistent) DISPOSABLE=0; shift;; --update) UPDATE=1; shift;; --diagnose) DIAGNOSE=1; shift;;
     chrome|chromium|brave|firefox|prisma) BROWSERS+=("$1"); shift;;
     *) echo "Unknown argument: $1"; usage; exit 1;;
@@ -84,8 +96,8 @@ while [ $# -gt 0 ]; do
 done
 case "$OS" in fedora) VER=${VER:-44};; rhel) VER=${VER:-10};; *) echo "--os must be fedora or rhel"; exit 1;; esac
 NAME=${NAME:-$OS$VER-browsers}
-[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ "$DIAGNOSE" = 1 ] || [ -n "$MEM_SET" ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] \
-  || { echo "Choose at least one browser or --rpm (or --update, --diagnose, --memory, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio, --camera for an existing VM)."; usage; exit 1; }
+[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ "$DIAGNOSE" = 1 ] || [ -n "$MEM_SET" ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] || [ -n "$NOTIFY" ] || [ $((${#SITES[@]} + ${#DROP_SITES[@]})) -gt 0 ] \
+  || { echo "Choose at least one browser or --rpm (or --update, --diagnose, --memory, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio, --camera, --notify, --site, --remove-site for an existing VM)."; usage; exit 1; }
 check_options
 }
 
@@ -101,6 +113,13 @@ check_options() {
   [ "$ISOLATE" != 1 ] || [ "$LAN" = 0 ] || die "--isolate and --lan exclude each other; name single ports with --allow-port"
   [ -z "$AUDIO_SET" ] || is_audio_mode "$AUDIO" || die "--audio: off, out or duplex"
   [ -z "$CAMERA_SET" ] || [ "$CAMERA" = off ] || [ "$CAMERA" = auto ] || is_usb_id "$CAMERA" || die "--camera: auto, a USB ID as lsusb prints it (for example 046d:085c), or off"
+  [ -z "$NOTIFY" ] || [[ $NOTIFY =~ ^(off|generic|text)$ ]] || die "--notify: off, generic or text"
+  local e
+  for e in "${SITES[@]}"; do
+    { [[ $e == *=* ]] && is_site_name "${e%%=*}"; } || die "--site: NAME=URL, with a NAME of letters, digits, spaces and . _ - (at most 40)"
+    is_site_url "${e#*=}" || die "--site: a plain http or https address such as https://chat.example.com/ (no user name; other characters percent-encoded)"
+  done
+  for e in "${DROP_SITES[@]}"; do is_site_name "$e" || die "--remove-site: the NAME of a site"; done
   ALLOW_TCP="" ALLOW_UDP=""
   [ -z "$ALLOW_SET" ] || split_ports "$ALLOW_PORTS" || die "--allow-port: ports from 1 to 65535, such as 22 or 22,8443/tcp,5353/udp"
 }
@@ -381,8 +400,24 @@ SSHOPT=(-F none -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=
 load_port() { PORT=$(cat "$DIR/port"); SSH=(ssh "${SSHOPT[@]}" -i "$KEYF" -o ConnectTimeout=5 -o UserKnownHostsFile="$KH" -p "$PORT"); }
 vm()   { "${SSH[@]}" admin@127.0.0.1 "$@"; }
 vmsh() { "${SSH[@]}" admin@127.0.0.1 "sudo bash -s $(printf '%q ' "$@")"; }   # run a root script from stdin, args quoted
+SSH=()
+# guest_has COMMAND: true if COMMAND succeeds in the VM. slow_step TEXT: the heading before a step
+# that installs packages in the VM; the steps print it only when they have something to install
+# (#44: without it a download of minutes looks like a hang).
+guest_has() { vm "$1" >/dev/null 2>&1; }
+slow_step() { log "$* (this can take a few minutes)"; }
+# wait_vm: until the VM has finished booting, up to 30 minutes (VMB_BOOT_WAIT, in seconds; the
+# first boot of a new VM sets it up). Says so if the VM isn't ready at once, then every 30 s.
 wait_vm() {
-  for _ in $(seq 1 180); do vm 'systemctl is-system-running --wait >/dev/null 2>&1; echo READY' 2>/dev/null | grep -q READY && return 0; sleep 5; done
+  local began=$SECONDS told=0
+  guest_has 'systemctl is-system-running | grep -qxE "running|degraded"' && return 0
+  log "Waiting for VM $NAME to start"
+  while [ $((SECONDS - began)) -lt "${VMB_BOOT_WAIT:-1800}" ]; do
+    # The limit ends a question the VM takes too long over, so the line below keeps coming.
+    timeout 25 "${SSH[@]}" admin@127.0.0.1 'systemctl is-system-running --wait >/dev/null 2>&1; echo READY' 2>/dev/null | grep -q READY && return 0
+    if [ $((SECONDS - began - told)) -ge 30 ]; then told=$((SECONDS - began)); echo "   still waiting ($told s)"; fi
+    sleep "${VMB_BOOT_POLL:-5}"
+  done
   die "VM did not come up (virsh console $NAME)"
 }
 reboot_vm() { vm 'sudo systemctl reboot' >/dev/null 2>&1 || true; sleep 20; wait_vm; }
@@ -391,7 +426,11 @@ reboot_vm() { vm 'sudo systemctl reboot' >/dev/null 2>&1 || true; sleep 20; wait
 # systemd-pam: see base_setup. libglvnd-gles: without it the browser's file chooser (GTK 4, no
 # portal in the VM) aborts the whole browser when it opens, because GTK needs libGLESv2.
 GUEST_PKGS="systemd-pam libglvnd-gles"
-ensure_guest_packages() { vm "rpm -q $GUEST_PKGS" >/dev/null 2>&1 || vmsh <<< "dnf -y -q install $GUEST_PKGS"; }
+ensure_guest_packages() {
+  guest_has "rpm -q $GUEST_PKGS" && return 0
+  slow_step "Installing missing packages in the VM"
+  vmsh <<< "dnf -y -q install $GUEST_PKGS"
+}
 
 base_setup() {
   log "Preparing the VM (updates, display support, automatic updates)"
@@ -533,10 +572,7 @@ abort_maintenance() {
 end_maintenance() {
   [ -n "$MAINT" ] || return 0
   log "Shutting VM $NAME down and saving this run's changes as its installed system"
-  for _ in $(seq 1 360); do   # up to an hour
-    vm 'systemctl is-active dnf5-automatic.service dnf-automatic.service | grep -qxE "activating|active|deactivating|reloading"' 2>/dev/null || break
-    sleep 10
-  done
+  wait_updates
   virsh shutdown "$NAME" >/dev/null
   local t=0
   until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
@@ -556,6 +592,59 @@ end_maintenance() {
   flock -u 8
   rm -f "$RUN/maintenance"; trap - EXIT
 }
+# wait_updates: waits for an automatic update that is running in the VM, up to an hour, so that a
+# shutdown doesn't cut it off.
+wait_updates() {
+  local i
+  for i in $(seq 1 360); do
+    vm 'systemctl is-active dnf5-automatic.service dnf-automatic.service | grep -qxE "activating|active|deactivating|reloading"' 2>/dev/null || return 0
+    [ $((i % 6)) -ne 1 ] || echo "   the VM is installing its automatic updates; waiting for them"
+    sleep "${VMB_UPDATE_POLL:-10}"
+  done
+}
+# end_run: the end of a run on a persistent VM (#45). With no browser open, nothing would ever shut
+# the VM down: it would stay online, and hold the camera and the microphone it has. So it is shut
+# down here as a launcher does after the last browser closes: under the launchers' lock, after a
+# running update, and switched off if it ignores the request for 2 minutes. A VM with a browser
+# open is left alone, and VMB_KEEP_RUNNING=1 keeps the VM up, as it does for launchers.
+# end_run sets VM_STATE, for the last line of the run: "shut off", "open" or "kept".
+end_run() {
+  VM_STATE="shut off"
+  if [ -n "$MAINT" ]; then end_maintenance; return 0; fi
+  if [ -n "${VMB_KEEP_RUNNING:-}" ]; then VM_STATE=kept; return 0; fi
+  run_dir
+  if open_sessions; then VM_STATE=open; return 0; fi
+  log "Shutting VM $NAME down: no browser of it is open"
+  wait_updates
+  exec 8>"$RUN/lock"; flock -w 120 8 || die "could not lock $RUN/lock"
+  if open_sessions; then VM_STATE=open; flock -u 8; return 0; fi
+  virsh shutdown "$NAME" >/dev/null 2>&1 || true
+  flock -u 8   # a launcher opened from here on waits for the shutdown and starts the VM again
+  for _ in $(seq 1 "${VMB_SHUTDOWN_WAIT:-120}"); do
+    [ "$(virsh domstate "$NAME" 2>/dev/null)" != "shut off" ] || break
+    sleep 1
+  done
+  flock -w 120 8 || die "could not lock $RUN/lock"
+  if open_sessions; then VM_STATE=open
+  else
+    if [ "$(virsh domstate "$NAME" 2>/dev/null)" != "shut off" ]; then
+      echo "WARNING: VM $NAME did not shut down; switching it off" >&2; virsh destroy "$NAME" >/dev/null 2>&1 || true
+    fi
+    net_down
+  fi
+  flock -u 8
+}
+# vm_state_text: VM_STATE in words, with what a running VM holds.
+vm_state_text() {
+  local held=""
+  [ "$(camera_id)" = off ] || held=", holding the camera"
+  [ "$(audio_mode)" != duplex ] || held+=", able to record the microphone"
+  case "$VM_STATE" in
+    "shut off") echo "It is shut off; opening a browser starts it";;
+    open) echo "It is running$held, because a browser is open; it shuts down when the last one closes";;
+    kept) echo "It is still running$held (VMB_KEEP_RUNNING). To stop it: virsh -c qemu:///session shutdown $NAME";;
+  esac
+}
 # setup_updates: automatic updates never reboot the VM themselves (#46). dnf-automatic's reboot is
 # "shutdown -r +5" with a warning nobody sees: for five minutes no browser could be started, then
 # the open ones were killed. And its timer, due while the desktop slept, fires the moment the
@@ -574,7 +663,7 @@ if [ ! -f /etc/systemd/journald.conf.d/vm-browser.conf ]; then
   systemctl restart systemd-journald && journalctl --flush || true
 fi
 EOF
-  if [ "$UPDATE" = 1 ]; then log "Installing updates"; vmsh <<< 'dnf -y -q upgrade'; fi
+  if [ "$UPDATE" = 1 ]; then slow_step "Installing updates in the VM"; vmsh <<< 'dnf -y -q upgrade'; fi
 }
 
 # setup_clock: a VM that was paused (the desktop slept, or libvirt saved the VM's memory at
@@ -588,6 +677,7 @@ EOF
 # clock and restarts chronyd when the two differ by more than a second. The launcher waits for
 # the result before it starts the browser.
 setup_clock() {
+  guest_has 'rpm -q chrony' || slow_step "Clock: installing chrony in the VM"
   vmsh <<'EOF'
 set -e
 rpm -q chrony >/dev/null 2>&1 || dnf -y -q install chrony
@@ -656,6 +746,7 @@ setup_netguard() {
   log "Network guard (desktop loopback and own addresses blocked; LAN $([ "$LAN" = 1 ] && echo allowed || echo blocked))"
   local tcp="" udp=""
   if is_isolated; then tcp=$(conf_get ALLOW_TCP); udp=$(conf_get ALLOW_UDP); fi
+  guest_has 'rpm -q nftables' || slow_step "Network guard: installing nftables in the VM"
   vmsh "$LAN" "$addrs" "$tcp" "$udp" <<'EOF'
 set -e
 rpm -q nftables >/dev/null 2>&1 || dnf -y -q install nftables
@@ -1040,6 +1131,7 @@ switch_audio() {
 setup_audio() {
   [ "$(audio_mode)" != off ] || return 0
   local rc=0
+  guest_has 'rpm -q pipewire pipewire-pulseaudio wireplumber && modinfo snd_hda_intel' || slow_step "Sound: installing PipeWire and the sound driver in the VM"
   vmsh <<'EOF' || rc=$?
 set -e
 rpm -q pipewire pipewire-pulseaudio wireplumber >/dev/null 2>&1 || dnf -y -q install pipewire pipewire-pulseaudio wireplumber
@@ -1090,15 +1182,20 @@ switch_memory() {
 # zram module, is told so and goes on without it.
 setup_zram() {
   local rc=0
+  guest_has 'rpm -q zram-generator' || slow_step "Memory: installing zram-generator in the VM"
   vmsh <<'EOF' || rc=$?
 rpm -q zram-generator >/dev/null 2>&1 || dnf -y -q install zram-generator || exit 42
 if ! grep -q '^# vm-browser zram$' /etc/systemd/zram-generator.conf 2>/dev/null; then
   printf '%s\n' '# vm-browser zram' '[zram0]' 'zram-size = ram / 2' 'compression-algorithm = zstd' > /etc/systemd/zram-generator.conf
 fi
 printf 'vm.swappiness = 100\nvm.page-cluster = 0\n' > /etc/sysctl.d/99-vm-browser-zram.conf
-modprobe zram 2>/dev/null || true
-systemctl daemon-reload
-systemctl restart systemd-zram-setup@zram0.service 2>/dev/null || true
+# Swap in use is left alone: restarting its setup service takes the swap away and then fails.
+if ! swapon --show=NAME --noheadings | grep -q zram; then
+  modprobe zram 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl reset-failed systemd-zram-setup@zram0.service dev-zram0.swap 2>/dev/null || true
+  systemctl start dev-zram0.swap 2>/dev/null || true
+fi
 sysctl -q -p /etc/sysctl.d/99-vm-browser-zram.conf >/dev/null 2>&1 || true
 swapon --show=NAME --noheadings | grep -q zram || exit 43
 EOF
@@ -1252,6 +1349,7 @@ switch_camera() {
 setup_camera() {
   [ "$(camera_id)" != off ] || return 0
   local rc=0
+  guest_has 'modinfo uvcvideo' || slow_step "Camera: installing the camera driver in the VM"
   vmsh <<'EOF' || rc=$?
 set -e
 id -nG browser | tr ' ' '\n' | grep -qx video || usermod -aG video browser
@@ -1295,7 +1393,7 @@ EOF
 
 install_browser() {
   local b=$1
-  log "Installing $b"
+  slow_step "Installing $b in the VM, or updating it"
   case "$b" in
     chrome) vmsh <<'EOF'
 set -e
@@ -1334,7 +1432,7 @@ install_rpm() {
   local f=$1 pkg
   pkg=$(rpm -qp --qf '%{NAME}' "$f" 2>/dev/null) || die "not an RPM: $f"
   safe_word "$pkg" || die "refusing package name $(printf '%q' "$pkg") in $f"
-  log "Installing $pkg from $(basename "$f")"
+  slow_step "Installing $pkg from $(basename "$f") in the VM"
   [ "$pkg" = prisma-access-browser-stable ] && prisma_prereqs
   # Copied into a new folder only admin can open, not a fixed name in a shared folder, where the
   # browser user could plant a file of its own for root to install. (On disk: /tmp is in RAM.)
@@ -1367,11 +1465,21 @@ safe_word() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && ${#1} -le 100 ]]; }
 # with \ " ` $ escaped by a backslash).
 desktop_quote() { local q=${1//\\/\\\\}; q=${q//\"/\\\"}; q=${q//\`/\\\`}; q=${q//\$/\\\$}; printf '"%s"' "$q"; }
 
+# notify_map DESKTOP-ID NAME WORD...: the line per WORD in $DIR/notify.map by which notify_target
+# finds this launcher: WORD, DESKTOP-ID and NAME, separated by tabs. All three are clean here.
+notify_map() {
+  local id=$1 name=$2 w; shift 2
+  { [ ! -f "$DIR/notify.map" ] || awk -F'\t' -v id="$id" '$2 != id' "$DIR/notify.map"
+    for w in "$@"; do [ -n "$w" ] || continue; printf '%s\t%s\t%s\n' "${w,,}" "$id" "$name"; done | sort -u; } > "$DIR/notify.map.new"
+  mv -f "$DIR/notify.map.new" "$DIR/notify.map"
+}
+
 # write_launcher PKG NAME EXE ICON-FILE WM: writes the launcher script and the menu entry from
 # validated values. EXE is refused unless it is a plain path; NAME is cleaned; WM falls back to
-# EXE's file name.
+# EXE's file name. With a URL (checked by is_site_url) as sixth argument it is a site's launcher:
+# PKG is then "site-SLUG", and the browser opens the URL in an app window.
 write_launcher() {
-  local pkg=$1 name exe=$3 iconf=$4 wm=$5 id bin
+  local pkg=$1 name exe=$3 iconf=$4 wm=$5 url=${6:-} id bin
   name=$(printf '%s' "$2" | clean_text); [ -n "$name" ] || name=$pkg
   safe_path "$exe" || die "refusing the start command the VM reported for $pkg: $(printf '%q' "$exe")"
   safe_word "$wm" || wm=$(basename "$exe")
@@ -1382,6 +1490,9 @@ write_launcher() {
     echo '#!/bin/bash'
     echo "# vm-browser launcher. Generated; rerun vm-browser.sh to change it."
     printf 'VM=%q DIR=%q KEY=%q KH=%q PORT=%q EXE=%q\n' "$NAME" "$DIR" "$BKEYF" "$KH" "$PORT" "$exe"
+    printf 'NOTIFY=%q APP=%q DID=%q\n' "${NOTIFY:-off}" "$name ($(printf '%s' "$NAME" | clean_text))" "$id"
+    if [ -n "$url" ]; then printf 'ARGS=(%q)\n' "--app=$url"; else echo 'ARGS=()'; fi
+    declare -f notify_clean notify_target notify_relay
     cat <<'LAUNCHER'
 export LIBVIRT_DEFAULT_URI=qemu:///session
 # ServerAlive*: a VM that stops answering ends the connection (and with it the windows) after
@@ -1494,6 +1605,7 @@ done
 # still running, so it connects to this display. Failures are ignored: guests without a portal
 # have nothing to set up. One line, so that any login shell of the guest user can run it.
 PREP='systemctl --user import-environment WAYLAND_DISPLAY >/dev/null 2>&1; busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus UpdateActivationEnvironment "a{ss}" 1 WAYLAND_DISPLAY "$WAYLAND_DISPLAY" >/dev/null 2>&1; systemctl --user reset-failed "xdg-desktop-portal*.service" >/dev/null 2>&1; systemctl --user try-restart xdg-desktop-portal-gtk.service >/dev/null 2>&1; exec "$@"'
+set -- "${ARGS[@]}" "$@"   # a site's launcher: --app=URL
 CMD="sh -c $(printf %q "$PREP") sh $EXE"; [ $# -eq 0 ] || CMD+=$(printf ' %q' "$@")   # no arguments: no empty one either
 # --secctx marks the VM's windows through the wp_security_context_v1 protocol, so compositors
 # that support it (Sway, Hyprland, ...) can tell them apart and withhold privileged protocols.
@@ -1501,7 +1613,7 @@ CMD="sh -c $(printf %q "$PREP") sh $EXE"; [ $# -eq 0 ] || CMD+=$(printf ' %q' "$
 # checked here, on the desktop, by a short-lived local waypipe client, never from what comes
 # back over the connection to the VM, so the VM can't talk the launcher out of it.
 SECCTX=()
-probe=$(mktemp -d); trap 'rm -rf "$probe"' EXIT
+probe=$(mktemp -d); trap 'rm -rf "$probe"; kill $mw $spid $rpid 2>/dev/null' EXIT   # the last three: started below
 waypipe --secctx "vm-browser.$VM" -s "$probe/s" client 2>/dev/null 9>&- & pp=$!
 for i in $(seq 1 60); do   # up to 3 s; on GNOME it fails within milliseconds
   kill -0 "$pp" 2>/dev/null || break
@@ -1537,9 +1649,17 @@ memwatch() {   # $1: 0 when the check above found memory low (already told)
 }
 low_mem; first=$?; [ $first -ne 0 ] || mem_note
 memwatch $first 9>&- & mw=$!
+# Notifications (--notify): the VM's notification service runs for as long as this launcher
+# does, and notify_relay shows what it sends. The mode is fixed here, not read from the VM.
+if [ "$NOTIFY" != off ] && command -v notify-send >/dev/null; then
+  exec 8< <(exec "${SSH[@]}" 'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus exec /usr/local/bin/vm-browser-notifyd' 2>/dev/null </dev/null 9>&-); spid=$!
+  notify_relay "$NOTIFY" "$APP" "$DID" <&8 9>&- & rpid=$!
+  exec 8<&-
+fi
 began=$SECONDS
 waypipe "${SECCTX[@]}" --no-gpu "${SSH[@]}" "$CMD" 9>&-; rc=$?
 kill "$mw" 2>/dev/null; wait "$mw" 2>/dev/null
+[ -z "$spid" ] || { kill "$spid" "$rpid" 2>/dev/null; wait "$rpid" 2>/dev/null; }
 # A browser that ends with an error (a crash, not a normal close) is reported once, so it doesn't
 # look like a silent shutdown. 255 is ssh's own failure: the VM could not be reached.
 # A session of at least 20 s (VMB_DROP_MIN) whose display link then dropped is told apart: a VM that is running
@@ -1614,6 +1734,8 @@ LAUNCHER
     echo 'Categories=Network;WebBrowser;'
     echo "StartupWMClass=$wm"
   } > "$HOME/.local/share/applications/$id.desktop"
+  if [ -n "$url" ]; then set -- "site:$(url_host "$url")"; else set -- "$pkg" "$wm" "$(basename "$exe")"; fi
+  notify_map "$id" "$name ($(printf '%s' "$NAME" | clean_text))" "$@"
   echo "Launcher: '$name ($NAME)' in your app menu ($bin)"
 }
 
@@ -1629,9 +1751,10 @@ fetch_icon() {
   fi
 }
 
-# Builds the launcher from the package's own .desktop file: name, command, icon, window class.
-make_launcher() {
-  local pkg=$1 info name exe icon wm id
+# guest_app PKG: reads name, exe, icon and wm (variables of the caller) from the package's own
+# .desktop file in the VM. They are hostile text: write_launcher and fetch_icon check them.
+guest_app() {
+  local pkg=$1 info
   safe_word "$pkg" || die "refusing package name $(printf '%q' "$pkg")"
   info=$(vmsh "$pkg" <<'EOF'
 d=$(rpm -ql "$1" | grep -E '^/usr/share/applications/[^/]+\.desktop$' | head -1)
@@ -1649,6 +1772,11 @@ EOF
 )
   { read -r name; read -r exe; read -r icon; read -r wm; } <<< "$info" || true   # $(...) drops empty last lines
   [ -n "$exe" ] || die "could not find how to start $pkg"
+}
+# Builds a browser's launcher: name, command, icon and window class of its package.
+make_launcher() {
+  local pkg=$1 name exe icon wm id
+  guest_app "$pkg"
   id="vmb-$NAME-$pkg"
   # Icons are parsed by the desktop's image loaders, so only PNG files up to 512 KiB are taken
   # (no SVG), checked by their signature, under a file name chosen here.
@@ -1658,6 +1786,247 @@ EOF
   gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 }
 
+# ---------- launchers for one site (--site) ----------
+# A site of its own in the app menu (#31): the VM's Chromium-based browser opens it in an app
+# window, whose window class names the site, so the desktop treats it as an application of its own.
+# $DIR/sites keeps them, a line each: NAME, URL and the browser's package, separated by tabs.
+is_site_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,39}$ ]]; }
+SITE_URL_RE='^https?://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+@:,;!*()#-]*)?$'
+is_site_url() { [ ${#1} -le 500 ] && [[ $1 =~ $SITE_URL_RE ]]; }
+site_slug() { local l=${1,,}; printf '%s' "${l//[^a-z0-9]/-}"; }
+url_host() { local h=${1#*://}; h=${h%%[/?#]*}; printf '%s' "$h"; }   # with its port, if it has one
+# site_class PKG URL: the Wayland app ID Chromium gives an app window: "chrome-HOST_PATH-Default",
+# where characters that don't belong in a file name are "_". Brave has its own prefix.
+site_class() {
+  local prefix=chrome host path; [ "$1" != brave-browser ] || prefix=brave
+  host=$(url_host "$2"); host=${host%%:*}
+  path=${2#*://}; path=${path%%[?#]*}; case "$path" in */*) path=/${path#*/};; *) path=/;; esac
+  printf '%s-%s_%s-Default' "$prefix" "$host" "${path//\//_}"
+}
+# chromium_based: the first Chromium-based browser named in this run, or else installed in the VM.
+chromium_based() {
+  local b have=()
+  [ ! -f "$DIR/browsers" ] || mapfile -t have < "$DIR/browsers"
+  for b in "${BROWSERS[@]}" "${have[@]}"; do
+    case "$b" in
+      chrome|google-chrome-stable) echo google-chrome-stable; return 0;;
+      chromium) echo chromium; return 0;;
+      brave|brave-browser) echo brave-browser; return 0;;
+      prisma|prisma-access-browser-stable) echo prisma-access-browser-stable; return 0;;
+    esac
+  done
+  return 1
+}
+# save_sites: brings $DIR/sites up to date with --site and --remove-site, before the VM is touched.
+save_sites() {
+  local e n name url p pkg=""
+  if [ ${#SITES[@]} -gt 0 ]; then
+    pkg=$(chromium_based) || die "--site needs a Chromium-based browser in VM $NAME: add chrome, chromium, brave or prisma to this run"
+  fi
+  touch "$DIR/sites"
+  for n in "${DROP_SITES[@]}" "${SITES[@]%%=*}"; do
+    e=$(site_slug "$n")
+    while IFS=$'\t' read -r name url p; do [ "$(site_slug "$name")" = "$e" ] || printf '%s\t%s\t%s\n' "$name" "$url" "$p"; done < "$DIR/sites" > "$DIR/sites.new"
+    mv -f "$DIR/sites.new" "$DIR/sites"
+    rm -f "$HOME/.local/bin/vmb-$NAME-site-$e" "$HOME/.local/share/applications/vmb-$NAME-site-$e.desktop" \
+      "$HOME/.local/share/icons/hicolor/256x256/apps/vmb-$NAME-site-$e.png"
+    notify_map "vmb-$NAME-site-$e" ""
+  done
+  for e in "${SITES[@]}"; do printf '%s\t%s\t%s\n' "${e%%=*}" "${e#*=}" "$pkg" >> "$DIR/sites"; done
+}
+# make_site NAME URL PKG: writes the site's launcher. Its icon is the site's own apple-touch-icon,
+# which the VM's browser account fetches, or else the browser's; fetch_icon checks it as any other.
+make_site() {
+  local site=$1 url=$2 pkg=$3 name exe icon wm id dest="$HOME/.local/share/icons/hicolor/256x256/apps"
+  guest_app "$pkg"
+  id="vmb-$NAME-site-$(site_slug "$site")"; icon=""
+  if [ -s "$dest/$id.png" ]; then icon=1
+  elif vmsh "${url%%://*}://$(url_host "$url")" <<'EOF' >/dev/null 2>&1 && fetch_icon /var/lib/vm-browser-site-icon.png "$id"; then icon=1
+for p in apple-touch-icon.png apple-touch-icon-precomposed.png; do
+  runuser -u browser -- curl -fsSL --proto =https,http --max-time 10 --max-filesize 524288 "$1/$p" > /var/lib/vm-browser-site-icon.png && exit 0
+done
+exit 1
+EOF
+  elif [ -s "$dest/vmb-$NAME-$pkg.png" ]; then cp -- "$dest/vmb-$NAME-$pkg.png" "$dest/$id.png"; icon=1; fi
+  write_launcher "site-$(site_slug "$site")" "$site" "$exe" "$icon" "$(site_class "$pkg" "$url")" "$url"
+}
+
+# ---------- notifications (--notify) ----------
+# A small service in the VM owns org.freedesktop.Notifications for the browser user and prints
+# one line per event on stdout; the launcher reads them over its SSH connection and shows them
+# with notify-send under the launcher's own desktop entry. The VM's lines are hostile input:
+# notify_relay (below) checks every field, cleans and caps the text, rate limits, and passes on
+# no markup, image, link, sound or action. The mode is kept on the desktop ($DIR/notify.mode)
+# and written into each launcher, so nothing in the VM can change it.
+#
+# Line format, fields separated by one space: "notify ID TITLE BODY APP" or "close ID" (ID is a
+# number, the others are base64, "-" for empty; APP is the sender's desktop entry and name, one per
+# line), and "ping" now and then.
+#
+# What the browsers need from the service (seen with Firefox 161 and Chromium, #30): they send
+# nothing to one that doesn't offer "actions" and markup, so it offers them and drops what comes.
+# Because of the markup the body arrives escaped (&lt;), which notify_clean undoes.
+#
+# One service runs per VM at a time: with several launchers open, the next one waits in D-Bus's
+# queue for the name and takes over when the first closes. Whichever runs, a notification is shown
+# under the launcher of the browser it names ($DIR/notify.map, written with the launchers).
+NOTIFYD=/usr/local/bin/vm-browser-notifyd
+notifyd_source() {
+  cat <<'PYEOF'
+#!/usr/bin/python3
+# vm-browser: notification service for the browser user. Prints events on stdout (see vm-browser.sh).
+import base64, sys
+from gi.repository import Gio, GLib
+
+XML = """<node><interface name="org.freedesktop.Notifications">
+<method name="GetCapabilities"><arg direction="out" type="as"/></method>
+<method name="Notify"><arg direction="in" type="s"/><arg direction="in" type="u"/><arg direction="in" type="s"/>
+<arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="in" type="as"/>
+<arg direction="in" type="a{sv}"/><arg direction="in" type="i"/><arg direction="out" type="u"/></method>
+<method name="CloseNotification"><arg direction="in" type="u"/></method>
+<method name="GetServerInformation"><arg direction="out" type="s"/><arg direction="out" type="s"/>
+<arg direction="out" type="s"/><arg direction="out" type="s"/></method>
+<signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal>
+</interface></node>"""
+PATH, IFACE = "/org/freedesktop/Notifications", "org.freedesktop.Notifications"
+live, state = set(), {"next": 1}
+loop = GLib.MainLoop()
+
+def out(line):
+    try:
+        sys.stdout.write(line + "\n"); sys.stdout.flush()
+    except OSError:
+        loop.quit()
+    return True
+
+def enc(text, cap):
+    b = text.encode("utf-8", "replace")[:cap]
+    return base64.b64encode(b).decode() if b else "-"
+
+def on_call(conn, sender, path, iface, method, params, inv):
+    if method == "GetCapabilities":
+        inv.return_value(GLib.Variant("(as)", (["actions", "body", "body-markup", "icon-static", "persistence"],)))
+    elif method == "GetServerInformation":
+        inv.return_value(GLib.Variant("(ssss)", ("vm-browser", "vm-browser", "1", "1.2")))
+    elif method == "Notify":
+        app, rid, _icon, title, body, _actions, hints = params.unpack()[:7]
+        app = "%s\n%s" % (hints.get("desktop-entry", ""), app)
+        if rid in live:
+            nid = rid
+        else:
+            nid = state["next"]; state["next"] += 1; live.add(nid)
+        out("notify %d %s %s %s" % (nid, enc(title, 300), enc(body, 900), enc(app, 100)))
+        inv.return_value(GLib.Variant("(u)", (nid,)))
+    elif method == "CloseNotification":
+        nid = params.unpack()[0]
+        if nid in live:
+            live.discard(nid)
+            out("close %d" % nid)
+            conn.emit_signal(None, PATH, IFACE, "NotificationClosed", GLib.Variant("(uu)", (nid, 3)))
+        inv.return_value(None)
+
+def on_bus(conn, name):
+    conn.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], on_call, None, None)
+
+# With the name taken by another launcher's service, this one waits in the queue for it (then
+# "lost" is called with a connection); without a connection there is nothing to wait for.
+Gio.bus_own_name(Gio.BusType.SESSION, IFACE, Gio.BusNameOwnerFlags.NONE,
+    on_bus, None, lambda c, n: None if c else loop.quit())
+GLib.timeout_add_seconds(5, lambda: out("ping"))   # a dead connection shows as a failed write
+loop.run()
+PYEOF
+}
+
+# setup_notify: installs the service in the VM (only when a launcher will use it).
+setup_notify() {
+  [ "$NOTIFY" != off ] || return 0
+  guest_has 'rpm -q python3 python3-gobject-base' || slow_step "Notifications: installing python3-gobject-base in the VM"
+  { echo 'rpm -q python3 python3-gobject-base >/dev/null 2>&1 || dnf -y -q install python3 python3-gobject-base'
+    printf 'cat > %s <<'"'"'PYEOF'"'"'\n' "$NOTIFYD"; notifyd_source
+    echo PYEOF
+    printf 'chmod 755 %s; restorecon %s 2>/dev/null || true\n' "$NOTIFYD" "$NOTIFYD"; } | vmsh
+}
+
+# notify_clean MAX: text from the VM on stdin: one line of valid UTF-8, tags removed, escaped
+# characters (&lt;) turned back, then no control or invisible direction characters and no markup
+# characters, at most MAX bytes. The removing comes last, so nothing escaped gets past it.
+notify_clean() {
+  iconv -f UTF-8 -t UTF-8 -c 2>/dev/null | LC_ALL=C tr '\n\t' '  ' \
+    | LC_ALL=C sed -e 's/<[^<>]*>//g' -e 's/&lt;/\xe2\x80\xb9/g' -e 's/&gt;/\xe2\x80\xba/g' -e 's/&quot;/"/g' \
+        -e "s/&#39;/'/g" -e "s/&apos;/'/g" -e 's/&amp;/\&/g' -e 's/   */ /g' \
+    | LC_ALL=C tr -d '\000-\037\177<>' \
+    | LC_ALL=C sed -e 's/\xc2[\x80-\x9f]//g' -e 's/\xe2\x80[\x8b-\x8f\xa8-\xae]//g' -e 's/\xe2\x81[\xa0-\xa9]//g' \
+        -e 's/\xef\xbb\xbf//g' -e 's/&/\xef\xbc\x86/g' \
+    | head -c "$1" | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null
+}
+
+# notify_target APP-FIELD BODY-FIELD: sets app and did (of notify_relay) to the launcher of the site
+# (--site) or else of the browser that the VM says sent the notification, if $DIR/notify.map has it. What the VM says is only compared
+# with the map's entries: a false claim moves a notification to another launcher of the same VM.
+notify_target() {
+  local words="" host="" key d n
+  [ -r "$DIR/notify.map" ] || return 0
+  # Chromium-based browsers put the site's host in the first line of the body.
+  [ "$2" = - ] || host=$(printf '%s' "$2" | base64 -d 2>/dev/null | head -1 | LC_ALL=C tr -d '\000' | LC_ALL=C sed 's/<[^<>]*>//g' | head -c 300)
+  if [[ $host =~ ^[a-z0-9.-]+(:[0-9]+)?$ ]]; then
+    while IFS=$'\t' read -r key d n; do
+      if [ "$key" = "site:$host" ]; then app=$n did=$d; return 0; fi
+    done < "$DIR/notify.map"
+  fi
+  [ "$1" = - ] || words=$(printf '%s' "$1" | base64 -d 2>/dev/null | LC_ALL=C tr -d '\000' | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  while IFS=$'\t' read -r key d n; do
+    if grep -qxF -- "$key" <<< "$words"; then app=$n did=$d; return 0; fi
+  done < "$DIR/notify.map"
+}
+# notify_relay MODE APP DESKTOP-ID: reads the VM's event lines on stdin and shows them with
+# notify-send under DESKTOP-ID (the launcher's .desktop file, without ".desktop"). Fixed limits:
+# lines of 2000 characters, 10 new notifications per 10 seconds (VMB_NOTIFY_RATE), 200 open ones.
+notify_relay() {
+  local mode=$1 own_app=$2 own_did=$3 app did line chunk kind id t b a extra title body d
+  local -A map=()
+  local -i cnt=0 start=$SECONDS
+  local -a args
+  while :; do
+    IFS= read -r -n 2000 line || [ -n "$line" ] || break
+    if [ "${#line}" -ge 2000 ]; then
+      while IFS= read -r -n 2000 chunk && [ "${#chunk}" -ge 2000 ]; do :; done
+      continue
+    fi
+    kind="" id="" t="" b="" a="" extra=""
+    read -r kind id t b a extra <<< "$line" || true
+    [[ $id =~ ^[0-9]{1,9}$ ]] || continue
+    case "$kind" in
+      notify)
+        [ -z "$extra" ] || continue
+        [[ $t =~ ^(-|[A-Za-z0-9+/]{0,600}={0,2})$ && $b =~ ^(-|[A-Za-z0-9+/]{0,1400}={0,2})$ && $a =~ ^(-|[A-Za-z0-9+/]{0,200}={0,2})$ ]] || continue
+        [ -n "${map[$id]:-}" ] || [ "${#map[@]}" -lt "${VMB_NOTIFY_MAX:-200}" ] || continue
+        if [ $((SECONDS - start)) -ge 10 ]; then start=$SECONDS cnt=0; fi
+        [ "$cnt" -lt "${VMB_NOTIFY_RATE:-10}" ] || continue
+        cnt+=1
+        title="New notification" body=""
+        if [ "$mode" = text ]; then
+          title="" body=""
+          [ "$t" = - ] || title=$(printf '%s' "$t" | base64 -d 2>/dev/null | notify_clean 80)
+          [ "$b" = - ] || body=$(printf '%s' "$b" | base64 -d 2>/dev/null | notify_clean 300)
+          [ -n "$title" ] || title="Notification"
+        fi
+        app=$own_app did=$own_did; notify_target "$a" "$b"
+        args=(-a "$app" -p "--hint=string:desktop-entry:$did")
+        [ -z "${map[$id]:-}" ] || args+=(-r "${map[$id]}")
+        args+=(-- "$title"); [ -z "$body" ] || args+=("$body")
+        d=$(notify-send "${args[@]}" 2>/dev/null) || continue
+        [[ $d =~ ^[0-9]{1,10}$ ]] && map[$id]=$d
+        ;;
+      close)
+        [ -n "${map[$id]:-}" ] || continue
+        gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+          --method org.freedesktop.Notifications.CloseNotification "${map[$id]}" >/dev/null 2>&1 || true
+        unset "map[$id]"
+        ;;
+    esac
+  done
+}
+
 # ---------- main ----------
 main() {
   parse_args "$@"
@@ -1665,6 +2034,13 @@ main() {
   if [ "$DIAGNOSE" = 1 ]; then
     virsh dominfo "$NAME" >/dev/null 2>&1 || die "VM $NAME doesn't exist"
     diagnose; return 0
+  fi
+  # --notify is kept on the desktop; a run without it keeps the mode of the earlier runs.
+  [ -n "$NOTIFY" ] || NOTIFY=$(cat "$DIR/notify.mode" 2>/dev/null || true)
+  [[ $NOTIFY =~ ^(off|generic|text)$ ]] || NOTIFY=off
+  if [ $((${#SITES[@]} + ${#DROP_SITES[@]})) -gt 0 ]; then
+    virsh dominfo "$NAME" >/dev/null 2>&1 || [ $((${#BROWSERS[@]} + ${#RPMS[@]})) -gt 0 ] || die "VM $NAME doesn't exist yet; name a browser to create it"
+    save_sites
   fi
   [ "$CAMERA" != auto ] || pick_camera
   if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
@@ -1694,8 +2070,10 @@ main() {
   setup_zram
   setup_audio
   setup_camera
+  setup_notify
   setup_updates
   warn_mixing
+  printf '%s\n' "$NOTIFY" > "$DIR/notify.mode"
   local made=() have=() p
   for b in "${BROWSERS[@]}"; do install_browser "$b"; made+=("$PKG"); done
   for r in "${RPMS[@]}"; do install_rpm "$r"; made+=("$PKG"); done
@@ -1707,15 +2085,31 @@ main() {
     [ "$WANT_DISPOSABLE" = 1 ] && die "could not rewrite the launcher for $p; remove $HOME/.local/bin/vmb-$NAME-$p or the package from $DIR/browsers"
     echo "WARNING: could not rewrite the launcher for $p" >&2
   done
+  local url
+  if [ -s "$DIR/sites" ]; then
+    while IFS=$'\t' read -r -u 7 b url p; do ( make_site "$b" "$url" "$p" ) || echo "WARNING: could not write the launcher of site $b" >&2; done 7< "$DIR/sites"
+  fi
   local used; used=$(vm 'df -h / | tail -1' | awk '{print $3" used of "$2}' | clean_text)
-  end_maintenance
+  end_run
   [ "$(audio_mode)" = off ] || echo "Sound: $(audio_mode) (through this desktop's PipeWire, as the stream 'vm-browser $NAME')"
   [ "$(camera_id)" = off ] || echo "Camera: USB device $(camera_id), the VM's while the VM runs"
+  [ "$NOTIFY" = off ] || echo "Notifications: $NOTIFY"
   if is_disposable; then
     log "Done. VM $NAME is disposable and shut off: each session starts from its installed system ($used; file $(du -h "$DIR/base.qcow2" | cut -f1))"
   else
     log "Done. VM $NAME: $used; disk file $(du -h "$DIR/disk.qcow2" | cut -f1)"
+    vm_state_text
   fi
+  how_to_open
+}
+# how_to_open: this script never opens a browser, so it says how to (#44).
+how_to_open() {
+  local f n; f=$(compgen -G "$HOME/.local/share/applications/vmb-$NAME-*.desktop" | sort) || return 0
+  echo "To open a browser, use your app menu, or run:"
+  while read -r f; do
+    n=$(basename "$f" .desktop); [ -x "$HOME/.local/bin/$n" ] || continue
+    printf '  %s  (%s)\n' "$HOME/.local/bin/$n" "$(sed -n 's/^Name=//p' "$f" | head -1 | clean_text)"
+  done <<< "$f"
 }
 
 # Run only when executed, not when sourced (tests/run.sh sources it to test single functions).

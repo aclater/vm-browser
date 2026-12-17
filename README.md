@@ -58,6 +58,8 @@ You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 8 GB of free mem
 | Enforce the network limits outside the VM | [Isolated VMs](#isolated-vms) |
 | Hear the VM's browsers, or use a microphone in them | [Sound](#sound) |
 | Use a camera in the VM's browsers | [Camera](#camera) |
+| See the browsers' notifications on your desktop | [Notifications](#notifications) |
+| Give one web site its own app menu entry and window | [Sites](#sites) |
 | Stop a VM from freezing in a video call, or give it more memory | [Memory](#memory) |
 | Remove a VM | [Daily use](#daily-use) |
 
@@ -77,7 +79,7 @@ You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 8 GB of free mem
 ./vm-browser.sh --name personal --rpm ~/Downloads/some-browser.x86_64.rpm
 ```
 
-Each browser gets a menu entry called **"&lt;Browser name&gt; (&lt;VM name&gt;)"** and a script in `~/.local/bin/vmb-<vm>-<package>`. Run the script again with more browsers to add them to an existing VM.
+Each browser gets a menu entry called **"&lt;Browser name&gt; (&lt;VM name&gt;)"** and a script in `~/.local/bin/vmb-<vm>-<package>`. Run the script again with more browsers to add them to an existing VM. Such a run never reinstalls the VM: it only adds what is missing, and says so before each step that downloads something in the VM, which can take a few minutes.
 
 ### One VM per trust level
 
@@ -114,6 +116,9 @@ The script registers the VM with the key.
 | `--persistent` | on | Keep the VM's disk between sessions again |
 | `--audio off\|out\|duplex` | `off` | Sound for the VM's browsers through your desktop's PipeWire: playback only, or playback and microphone (see [Sound](#sound)). Stays for later runs |
 | `--camera auto\|ID\|off` | `off` | Hand one USB camera of your desktop to the VM while it runs: `auto` finds it, or name it by its USB ID such as `046d:085c` (see [Camera](#camera)). Stays for later runs |
+| `--notify off\|generic\|text` | `off` | Show the browsers' notifications on your desktop (see [Notifications](#notifications)). Stays for later runs |
+| `--site NAME=URL` | — | Give one web site its own app menu entry, window and notifications (see [Sites](#sites)). Repeatable. Stays for later runs |
+| `--remove-site NAME` | — | Remove that entry again. Repeatable |
 | `--update` | — | Install the guest's updates now. Needs no browser |
 | `--diagnose` | — | Print the running VM's memory state: `free`, swap, the kernel's memory-pressure counters, memory messages from the journal (see [Memory](#memory)). Changes nothing |
 
@@ -121,6 +126,7 @@ The script registers the VM with the key.
 
 - **Open a browser:** use its menu entry. The VM starts automatically.
 - **Close it:** when the last browser window of a VM closes, the VM shuts down, after any update running in it has finished (a disposable VM doesn't wait: it loses the update anyway). A VM that hasn't shut down two minutes after being asked is switched off, since a compromised VM could ignore the request. To keep it running, start the launcher with `VMB_KEEP_RUNNING=1`, and stop it by hand with `virsh -c qemu:///session shutdown <vm>`.
+- **After a run of the script** the VM is shut down too, unless one of its browsers is open, so an idle VM isn't online and doesn't keep your camera or microphone. `VMB_KEEP_RUNNING=1 ./vm-browser.sh …` leaves it running. The last lines of a run say which it is.
 - **Update a VM by hand:** `./vm-browser.sh --name <vm> --update`.
 - **Admin shell:** `ssh -F none -i ~/.local/share/vm-browser/<vm>/id_ed25519 -o UserKnownHostsFile=~/.local/share/vm-browser/<vm>/known_hosts -p <port> admin@127.0.0.1` (the port is in `~/.local/share/vm-browser/<vm>/port`).
 - **Remove a VM:**
@@ -144,6 +150,47 @@ By default a VM keeps its disk, so anything that compromises it stays until you 
 - **Script runs** (adding a browser, `--update`, `--lan`, `--isolate`) change the installed system. They need the VM shut off with no browser open, and launchers refuse to start until the run has finished. If a run fails, its changes are discarded. If it is interrupted while saving them into the installed system, launchers refuse to start until the next run (for example `--update`) has finished the save.
 - **An existing VM** made disposable keeps its current disk as the installed system, including anything a past session left there. To start clean, remove the VM and create it again with `--disposable`.
 - `--persistent` makes the VM keep its disk again.
+
+## Notifications
+
+A browser in the VM can't show a notification on its own: the VM has no notification service. With `--notify`, a small service in the VM takes what the browser sends, the launcher reads it over its SSH connection and shows each notification on your desktop under the launcher's own desktop entry. The desktop lists it with the launcher's icon, and docks that show unread counts can badge that icon.
+
+```
+./vm-browser.sh --name personal --notify generic firefox   # when creating the VM
+./vm-browser.sh --name personal --notify text              # on any later run
+./vm-browser.sh --name personal --notify off               # back to the default
+```
+
+| Mode | What your desktop shows | What the VM can make it show |
+|---|---|---|
+| `off` (default) | Nothing | Nothing. No notification service runs in the VM |
+| `generic` | A fixed line, "New notification", under the launcher's name | That a notification happened, and when |
+| `text` | The notification's own title (80 bytes) and body (300 bytes), cleaned | Any text of that size. A compromised browser can show misleading text, such as a fake security warning, under the launcher's name and icon |
+
+- **Applied on the desktop:** the mode is kept in `~/.local/share/vm-browser/<vm>/notify.mode` and written into each launcher, so nothing in the VM can change it. Launchers are written again on every run.
+- **Guest text is hostile:** control characters, markup characters, invisible direction marks and invalid UTF-8 are removed, escaped text is shown as plain text, all of it is capped, and at most 10 new notifications are shown per 10 seconds and 200 are tracked at once. Markup, images, links, sounds and action buttons are never passed on.
+- **Withdrawals** are forwarded: a notification the site retracts goes away on the desktop, so counts stay right.
+- **No site filter here:** the browser's own per-site permission decides what notifies, and your desktop's notification settings decide how it is shown.
+- **Needs** `notify-send` (libnotify) and `gdbus` on the desktop. The VM installs `python3-gobject-base` on the run that turns it on.
+- **Several browsers open in one VM:** each notification is shown under the launcher of the browser that sent it. The VM says which one that was, so a compromised browser can only pass its notifications off as another browser's of the same VM.
+- **A click** on a notification does what your desktop does with the launcher's entry. It is not passed on to the site.
+- **Tested with** Firefox and Chromium on Fedora. Prisma Access Browser is not tested, and its managed policy may restrict notifications.
+
+## Sites
+
+`--site` gives one web site, such as a chat or mail service, its own entry in your app menu. It opens in a window of its own without tabs, which your desktop treats as a separate application, with its own icon and, with [`--notify`](#notifications), its own notifications.
+
+```
+./vm-browser.sh --name personal --site "Chat=https://chat.example.com/"
+./vm-browser.sh --name personal --remove-site Chat
+```
+
+- **Browser:** the site opens in a Chromium-based browser of the VM: the one named in the same run, otherwise the first one installed. Firefox has no equivalent.
+- **Same profile:** it is the browser you already use in that VM, with its sign-ins. It adds no isolation between sites: use [separate VMs](#one-vm-per-trust-level) for that.
+- **Browser already open:** the running browser opens the site's window, so it stays open as long as that browser's launcher does.
+- **Icon:** the site's `apple-touch-icon.png`, fetched by the VM and accepted only as a PNG of at most 512 KiB, otherwise the browser's icon.
+- **Notifications:** the VM says which site one came from. A false claim can only move a notification to another launcher of the same VM.
+- **Tested with** Chromium on Fedora. The window class of Chrome, Brave and Prisma Access Browser is assumed to follow the same pattern. If it doesn't, the window works but is listed without the site's icon.
 
 ## Memory
 
