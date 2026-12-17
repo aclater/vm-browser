@@ -59,6 +59,11 @@ Options:
   --notify MODE        Show the browsers' notifications on this desktop: off (the default),
                        generic (a fixed line, no text from the VM) or text (the
                        notification's own title and body, cleaned). Kept for later runs
+  --site NAME=URL      Give one web site its own entry in your app menu, with its own window,
+                       icon and notifications, e.g. --site "Chat=https://chat.example.com/".
+                       Needs a Chromium-based browser in the VM (the one named in this run,
+                       otherwise the first one installed). Repeatable; kept for later runs
+  --remove-site NAME   Remove that entry again. Repeatable
   --update             Install the guest's updates now (for a disposable VM: into its
                        installed system). Needs no browser
   --diagnose           Print the memory state of the running VM (free, swap, the kernel's
@@ -69,7 +74,7 @@ EOF
 }
 
 OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=8 MEM_SET="" CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 DIAGNOSE=0 ISOLATE="" ALLOW_PORTS="" ALLOW_SET="" AUDIO=""
-BROWSERS=() RPMS=() AUDIO_SET="" CAMERA="" CAMERA_SET="" NOTIFY=""
+BROWSERS=() RPMS=() AUDIO_SET="" CAMERA="" CAMERA_SET="" NOTIFY="" SITES=() DROP_SITES=()
 parse_args() {
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -81,6 +86,8 @@ while [ $# -gt 0 ]; do
     --allow-port) ALLOW_PORTS+="${ALLOW_PORTS:+,}${2:-}"; ALLOW_SET=1; shift 2;;
     --audio) AUDIO=${2:-}; AUDIO_SET=1; shift 2;;
     --camera) CAMERA=${2:-}; CAMERA_SET=1; shift 2;;
+    --site) [ $# -ge 2 ] || die "--site: NAME=URL"; SITES+=("$2"); shift 2;;
+    --remove-site) [ $# -ge 2 ] || die "--remove-site: the NAME of a site"; DROP_SITES+=("$2"); shift 2;;
     --notify) [ $# -ge 2 ] && [ -n "$2" ] || die "--notify: off, generic or text"; NOTIFY=$2; shift 2;;
     --disposable) DISPOSABLE=1; shift;; --persistent) DISPOSABLE=0; shift;; --update) UPDATE=1; shift;; --diagnose) DIAGNOSE=1; shift;;
     chrome|chromium|brave|firefox|prisma) BROWSERS+=("$1"); shift;;
@@ -89,8 +96,8 @@ while [ $# -gt 0 ]; do
 done
 case "$OS" in fedora) VER=${VER:-44};; rhel) VER=${VER:-10};; *) echo "--os must be fedora or rhel"; exit 1;; esac
 NAME=${NAME:-$OS$VER-browsers}
-[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ "$DIAGNOSE" = 1 ] || [ -n "$MEM_SET" ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] || [ -n "$NOTIFY" ] \
-  || { echo "Choose at least one browser or --rpm (or --update, --diagnose, --memory, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio, --camera, --notify for an existing VM)."; usage; exit 1; }
+[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ "$DIAGNOSE" = 1 ] || [ -n "$MEM_SET" ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] || [ -n "$NOTIFY" ] || [ $((${#SITES[@]} + ${#DROP_SITES[@]})) -gt 0 ] \
+  || { echo "Choose at least one browser or --rpm (or --update, --diagnose, --memory, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio, --camera, --notify, --site, --remove-site for an existing VM)."; usage; exit 1; }
 check_options
 }
 
@@ -107,6 +114,12 @@ check_options() {
   [ -z "$AUDIO_SET" ] || is_audio_mode "$AUDIO" || die "--audio: off, out or duplex"
   [ -z "$CAMERA_SET" ] || [ "$CAMERA" = off ] || [ "$CAMERA" = auto ] || is_usb_id "$CAMERA" || die "--camera: auto, a USB ID as lsusb prints it (for example 046d:085c), or off"
   [ -z "$NOTIFY" ] || [[ $NOTIFY =~ ^(off|generic|text)$ ]] || die "--notify: off, generic or text"
+  local e
+  for e in "${SITES[@]}"; do
+    { [[ $e == *=* ]] && is_site_name "${e%%=*}"; } || die "--site: NAME=URL, with a NAME of letters, digits, spaces and . _ - (at most 40)"
+    is_site_url "${e#*=}" || die "--site: a plain http or https address such as https://chat.example.com/ (no user name; other characters percent-encoded)"
+  done
+  for e in "${DROP_SITES[@]}"; do is_site_name "$e" || die "--remove-site: the NAME of a site"; done
   ALLOW_TCP="" ALLOW_UDP=""
   [ -z "$ALLOW_SET" ] || split_ports "$ALLOW_PORTS" || die "--allow-port: ports from 1 to 65535, such as 22 or 22,8443/tcp,5353/udp"
 }
@@ -1453,15 +1466,16 @@ desktop_quote() { local q=${1//\\/\\\\}; q=${q//\"/\\\"}; q=${q//\`/\\\`}; q=${q
 notify_map() {
   local id=$1 name=$2 w; shift 2
   { [ ! -f "$DIR/notify.map" ] || awk -F'\t' -v id="$id" '$2 != id' "$DIR/notify.map"
-    for w in "$@"; do printf '%s\t%s\t%s\n' "${w,,}" "$id" "$name"; done | sort -u; } > "$DIR/notify.map.new"
+    for w in "$@"; do [ -n "$w" ] || continue; printf '%s\t%s\t%s\n' "${w,,}" "$id" "$name"; done | sort -u; } > "$DIR/notify.map.new"
   mv -f "$DIR/notify.map.new" "$DIR/notify.map"
 }
 
 # write_launcher PKG NAME EXE ICON-FILE WM: writes the launcher script and the menu entry from
 # validated values. EXE is refused unless it is a plain path; NAME is cleaned; WM falls back to
-# EXE's file name.
+# EXE's file name. With a URL (checked by is_site_url) as sixth argument it is a site's launcher:
+# PKG is then "site-SLUG", and the browser opens the URL in an app window.
 write_launcher() {
-  local pkg=$1 name exe=$3 iconf=$4 wm=$5 id bin
+  local pkg=$1 name exe=$3 iconf=$4 wm=$5 url=${6:-} id bin
   name=$(printf '%s' "$2" | clean_text); [ -n "$name" ] || name=$pkg
   safe_path "$exe" || die "refusing the start command the VM reported for $pkg: $(printf '%q' "$exe")"
   safe_word "$wm" || wm=$(basename "$exe")
@@ -1473,6 +1487,7 @@ write_launcher() {
     echo "# vm-browser launcher. Generated; rerun vm-browser.sh to change it."
     printf 'VM=%q DIR=%q KEY=%q KH=%q PORT=%q EXE=%q\n' "$NAME" "$DIR" "$BKEYF" "$KH" "$PORT" "$exe"
     printf 'NOTIFY=%q APP=%q DID=%q\n' "${NOTIFY:-off}" "$name ($(printf '%s' "$NAME" | clean_text))" "$id"
+    if [ -n "$url" ]; then printf 'ARGS=(%q)\n' "--app=$url"; else echo 'ARGS=()'; fi
     declare -f notify_clean notify_target notify_relay
     cat <<'LAUNCHER'
 export LIBVIRT_DEFAULT_URI=qemu:///session
@@ -1586,6 +1601,7 @@ done
 # still running, so it connects to this display. Failures are ignored: guests without a portal
 # have nothing to set up. One line, so that any login shell of the guest user can run it.
 PREP='systemctl --user import-environment WAYLAND_DISPLAY >/dev/null 2>&1; busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus UpdateActivationEnvironment "a{ss}" 1 WAYLAND_DISPLAY "$WAYLAND_DISPLAY" >/dev/null 2>&1; systemctl --user reset-failed "xdg-desktop-portal*.service" >/dev/null 2>&1; systemctl --user try-restart xdg-desktop-portal-gtk.service >/dev/null 2>&1; exec "$@"'
+set -- "${ARGS[@]}" "$@"   # a site's launcher: --app=URL
 CMD="sh -c $(printf %q "$PREP") sh $EXE"; [ $# -eq 0 ] || CMD+=$(printf ' %q' "$@")   # no arguments: no empty one either
 # --secctx marks the VM's windows through the wp_security_context_v1 protocol, so compositors
 # that support it (Sway, Hyprland, ...) can tell them apart and withhold privileged protocols.
@@ -1714,7 +1730,8 @@ LAUNCHER
     echo 'Categories=Network;WebBrowser;'
     echo "StartupWMClass=$wm"
   } > "$HOME/.local/share/applications/$id.desktop"
-  notify_map "$id" "$name ($(printf '%s' "$NAME" | clean_text))" "$pkg" "$wm" "$(basename "$exe")"
+  if [ -n "$url" ]; then set -- "site:$(url_host "$url")"; else set -- "$pkg" "$wm" "$(basename "$exe")"; fi
+  notify_map "$id" "$name ($(printf '%s' "$NAME" | clean_text))" "$@"
   echo "Launcher: '$name ($NAME)' in your app menu ($bin)"
 }
 
@@ -1730,9 +1747,10 @@ fetch_icon() {
   fi
 }
 
-# Builds the launcher from the package's own .desktop file: name, command, icon, window class.
-make_launcher() {
-  local pkg=$1 info name exe icon wm id
+# guest_app PKG: reads name, exe, icon and wm (variables of the caller) from the package's own
+# .desktop file in the VM. They are hostile text: write_launcher and fetch_icon check them.
+guest_app() {
+  local pkg=$1 info
   safe_word "$pkg" || die "refusing package name $(printf '%q' "$pkg")"
   info=$(vmsh "$pkg" <<'EOF'
 d=$(rpm -ql "$1" | grep -E '^/usr/share/applications/[^/]+\.desktop$' | head -1)
@@ -1750,6 +1768,11 @@ EOF
 )
   { read -r name; read -r exe; read -r icon; read -r wm; } <<< "$info" || true   # $(...) drops empty last lines
   [ -n "$exe" ] || die "could not find how to start $pkg"
+}
+# Builds a browser's launcher: name, command, icon and window class of its package.
+make_launcher() {
+  local pkg=$1 name exe icon wm id
+  guest_app "$pkg"
   id="vmb-$NAME-$pkg"
   # Icons are parsed by the desktop's image loaders, so only PNG files up to 512 KiB are taken
   # (no SVG), checked by their signature, under a file name chosen here.
@@ -1757,6 +1780,71 @@ EOF
   write_launcher "$pkg" "$name" "$exe" "$icon" "$wm"
   grep -qx -- "$pkg" "$DIR/browsers" 2>/dev/null || echo "$pkg" >> "$DIR/browsers"
   gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+}
+
+# ---------- launchers for one site (--site) ----------
+# A site of its own in the app menu (#31): the VM's Chromium-based browser opens it in an app
+# window, whose window class names the site, so the desktop treats it as an application of its own.
+# $DIR/sites keeps them, a line each: NAME, URL and the browser's package, separated by tabs.
+is_site_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,39}$ ]]; }
+SITE_URL_RE='^https?://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+@:,;!*()#-]*)?$'
+is_site_url() { [ ${#1} -le 500 ] && [[ $1 =~ $SITE_URL_RE ]]; }
+site_slug() { local l=${1,,}; printf '%s' "${l//[^a-z0-9]/-}"; }
+url_host() { local h=${1#*://}; h=${h%%[/?#]*}; printf '%s' "$h"; }   # with its port, if it has one
+# site_class PKG URL: the Wayland app ID Chromium gives an app window: "chrome-HOST_PATH-Default",
+# where characters that don't belong in a file name are "_". Brave has its own prefix.
+site_class() {
+  local prefix=chrome host path; [ "$1" != brave-browser ] || prefix=brave
+  host=$(url_host "$2"); host=${host%%:*}
+  path=${2#*://}; path=${path%%[?#]*}; case "$path" in */*) path=/${path#*/};; *) path=/;; esac
+  printf '%s-%s_%s-Default' "$prefix" "$host" "${path//\//_}"
+}
+# chromium_based: the first Chromium-based browser named in this run, or else installed in the VM.
+chromium_based() {
+  local b have=()
+  [ ! -f "$DIR/browsers" ] || mapfile -t have < "$DIR/browsers"
+  for b in "${BROWSERS[@]}" "${have[@]}"; do
+    case "$b" in
+      chrome|google-chrome-stable) echo google-chrome-stable; return 0;;
+      chromium) echo chromium; return 0;;
+      brave|brave-browser) echo brave-browser; return 0;;
+      prisma|prisma-access-browser-stable) echo prisma-access-browser-stable; return 0;;
+    esac
+  done
+  return 1
+}
+# save_sites: brings $DIR/sites up to date with --site and --remove-site, before the VM is touched.
+save_sites() {
+  local e n name url p pkg=""
+  if [ ${#SITES[@]} -gt 0 ]; then
+    pkg=$(chromium_based) || die "--site needs a Chromium-based browser in VM $NAME: add chrome, chromium, brave or prisma to this run"
+  fi
+  touch "$DIR/sites"
+  for n in "${DROP_SITES[@]}" "${SITES[@]%%=*}"; do
+    e=$(site_slug "$n")
+    while IFS=$'\t' read -r name url p; do [ "$(site_slug "$name")" = "$e" ] || printf '%s\t%s\t%s\n' "$name" "$url" "$p"; done < "$DIR/sites" > "$DIR/sites.new"
+    mv -f "$DIR/sites.new" "$DIR/sites"
+    rm -f "$HOME/.local/bin/vmb-$NAME-site-$e" "$HOME/.local/share/applications/vmb-$NAME-site-$e.desktop" \
+      "$HOME/.local/share/icons/hicolor/256x256/apps/vmb-$NAME-site-$e.png"
+    notify_map "vmb-$NAME-site-$e" ""
+  done
+  for e in "${SITES[@]}"; do printf '%s\t%s\t%s\n' "${e%%=*}" "${e#*=}" "$pkg" >> "$DIR/sites"; done
+}
+# make_site NAME URL PKG: writes the site's launcher. Its icon is the site's own apple-touch-icon,
+# which the VM's browser account fetches, or else the browser's; fetch_icon checks it as any other.
+make_site() {
+  local site=$1 url=$2 pkg=$3 name exe icon wm id dest="$HOME/.local/share/icons/hicolor/256x256/apps"
+  guest_app "$pkg"
+  id="vmb-$NAME-site-$(site_slug "$site")"; icon=""
+  if [ -s "$dest/$id.png" ]; then icon=1
+  elif vmsh "${url%%://*}://$(url_host "$url")" <<'EOF' >/dev/null 2>&1 && fetch_icon /var/lib/vm-browser-site-icon.png "$id"; then icon=1
+for p in apple-touch-icon.png apple-touch-icon-precomposed.png; do
+  runuser -u browser -- curl -fsSL --proto =https,http --max-time 10 --max-filesize 524288 "$1/$p" > /var/lib/vm-browser-site-icon.png && exit 0
+done
+exit 1
+EOF
+  elif [ -s "$dest/vmb-$NAME-$pkg.png" ]; then cp -- "$dest/vmb-$NAME-$pkg.png" "$dest/$id.png"; icon=1; fi
+  write_launcher "site-$(site_slug "$site")" "$site" "$exe" "$icon" "$(site_class "$pkg" "$url")" "$url"
 }
 
 # ---------- notifications (--notify) ----------
@@ -1868,13 +1956,20 @@ notify_clean() {
     | head -c "$1" | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null
 }
 
-# notify_target APP-FIELD: sets app and did (of notify_relay) to the launcher of the browser that
-# the VM says sent the notification, if $DIR/notify.map has it. What the VM says is only compared
+# notify_target APP-FIELD BODY-FIELD: sets app and did (of notify_relay) to the launcher of the site
+# (--site) or else of the browser that the VM says sent the notification, if $DIR/notify.map has it. What the VM says is only compared
 # with the map's entries: a false claim moves a notification to another launcher of the same VM.
 notify_target() {
-  local words key d n
-  [ "$1" != - ] && [ -r "$DIR/notify.map" ] || return 0
-  words=$(printf '%s' "$1" | base64 -d 2>/dev/null | LC_ALL=C tr -d '\000' | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  local words="" host="" key d n
+  [ -r "$DIR/notify.map" ] || return 0
+  # Chromium-based browsers put the site's host in the first line of the body.
+  [ "$2" = - ] || host=$(printf '%s' "$2" | base64 -d 2>/dev/null | head -1 | LC_ALL=C tr -d '\000' | LC_ALL=C sed 's/<[^<>]*>//g' | head -c 300)
+  if [[ $host =~ ^[a-z0-9.-]+(:[0-9]+)?$ ]]; then
+    while IFS=$'\t' read -r key d n; do
+      if [ "$key" = "site:$host" ]; then app=$n did=$d; return 0; fi
+    done < "$DIR/notify.map"
+  fi
+  [ "$1" = - ] || words=$(printf '%s' "$1" | base64 -d 2>/dev/null | LC_ALL=C tr -d '\000' | LC_ALL=C tr '[:upper:]' '[:lower:]')
   while IFS=$'\t' read -r key d n; do
     if grep -qxF -- "$key" <<< "$words"; then app=$n did=$d; return 0; fi
   done < "$DIR/notify.map"
@@ -1911,7 +2006,7 @@ notify_relay() {
           [ "$b" = - ] || body=$(printf '%s' "$b" | base64 -d 2>/dev/null | notify_clean 300)
           [ -n "$title" ] || title="Notification"
         fi
-        app=$own_app did=$own_did; notify_target "$a"
+        app=$own_app did=$own_did; notify_target "$a" "$b"
         args=(-a "$app" -p "--hint=string:desktop-entry:$did")
         [ -z "${map[$id]:-}" ] || args+=(-r "${map[$id]}")
         args+=(-- "$title"); [ -z "$body" ] || args+=("$body")
@@ -1939,6 +2034,10 @@ main() {
   # --notify is kept on the desktop; a run without it keeps the mode of the earlier runs.
   [ -n "$NOTIFY" ] || NOTIFY=$(cat "$DIR/notify.mode" 2>/dev/null || true)
   [[ $NOTIFY =~ ^(off|generic|text)$ ]] || NOTIFY=off
+  if [ $((${#SITES[@]} + ${#DROP_SITES[@]})) -gt 0 ]; then
+    virsh dominfo "$NAME" >/dev/null 2>&1 || [ $((${#BROWSERS[@]} + ${#RPMS[@]})) -gt 0 ] || die "VM $NAME doesn't exist yet; name a browser to create it"
+    save_sites
+  fi
   [ "$CAMERA" != auto ] || pick_camera
   if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
     [ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || die "VM $NAME doesn't exist yet; name a browser or --rpm to create it"
@@ -1982,6 +2081,10 @@ main() {
     [ "$WANT_DISPOSABLE" = 1 ] && die "could not rewrite the launcher for $p; remove $HOME/.local/bin/vmb-$NAME-$p or the package from $DIR/browsers"
     echo "WARNING: could not rewrite the launcher for $p" >&2
   done
+  local url
+  if [ -s "$DIR/sites" ]; then
+    while IFS=$'\t' read -r -u 7 b url p; do ( make_site "$b" "$url" "$p" ) || echo "WARNING: could not write the launcher of site $b" >&2; done 7< "$DIR/sites"
+  fi
   local used; used=$(vm 'df -h / | tail -1' | awk '{print $3" used of "$2}' | clean_text)
   end_run
   [ "$(audio_mode)" = off ] || echo "Sound: $(audio_mode) (through this desktop's PipeWire, as the stream 'vm-browser $NAME')"

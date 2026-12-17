@@ -259,6 +259,21 @@ GUEST
   kill $npids 2>/dev/null || true
   "${SSH[@]}" 'pkill firefox; pkill chromium; pkill -f "[h]ttp.server"; sleep 2; pgrep -f "[v]m-browser-notifyd"' && sleep 10
   "${SSH[@]}" 'pgrep -f "[v]m-browser-notifyd" >/dev/null' && fail "the notification service runs on with no launcher open"
+  # --site (#31): the site's own launcher opens an app window with the window class its menu entry
+  # names, and the site's notifications are shown under it, not under Chromium's.
+  "${SSH[@]}" 'cd ~/e2e && setsid python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null & sleep 1'
+  VMB_KEEP_RUNNING=1 ./vm-browser.sh --name "$NAME" --site "E2E Site=http://localhost:8000/n.html?who=site" > "$N/run.log" 2>&1 || { tail -20 "$N/run.log" >&2; fail "the run with --site failed"; }
+  wmclass=$(sed -n 's/^StartupWMClass=//p' "$HOME/.local/share/applications/vmb-$NAME-site-e2e-site.desktop")
+  npids=""
+  nlaunch site-e2e-site site
+  swaymsg -t get_tree | grep -E '"app_id"' | sort -u || true
+  swaymsg -t get_tree | grep -qF "\"app_id\": \"$wmclass\"" || fail "no window with the site's window class $wmclass"
+  pass "--site: the site's launcher opens a window of its own class ($wmclass), and the site's notification is shown under it"
+  # shellcheck disable=SC2086  # a list of process IDs
+  kill $npids 2>/dev/null || true
+  "${SSH[@]}" 'pkill chromium; pkill -f "[h]ttp.server"' || true
+  VMB_KEEP_RUNNING=1 ./vm-browser.sh --name "$NAME" --remove-site "E2E Site" > "$N/run.log" 2>&1 || fail "the run with --remove-site failed"
+  [ ! -e "$HOME/.local/bin/vmb-$NAME-site-e2e-site" ] || fail "--remove-site left the launcher"
   VMB_KEEP_RUNNING=1 ./vm-browser.sh --name "$NAME" --notify off > "$N/run.log" 2>&1 || fail "the run with --notify off failed"
   grep -q '^NOTIFY=off ' "$L" || fail "--notify off is not in the launcher"
   pass "the notification service ends with the launchers; --notify off is applied"

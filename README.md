@@ -48,6 +48,7 @@ You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 8 GB of free mem
 | Hear the VM's browsers, or use a microphone in them | [Sound](#sound) |
 | Use a camera in the VM's browsers | [Camera](#camera) |
 | See the browsers' notifications on your desktop | [Notifications](#notifications) |
+| Give one web site its own app menu entry and window | [Sites](#sites) |
 | Stop a VM from freezing in a video call, or give it more memory | [Memory](#memory) |
 | Remove a VM | [Daily use](#daily-use) |
 
@@ -105,6 +106,8 @@ The script registers the VM with the key.
 | `--audio off\|out\|duplex` | `off` | Sound for the VM's browsers through your desktop's PipeWire: playback only, or playback and microphone (see [Sound](#sound)). Stays for later runs |
 | `--camera auto\|ID\|off` | `off` | Hand one USB camera of your desktop to the VM while it runs: `auto` finds it, or name it by its USB ID such as `046d:085c` (see [Camera](#camera)). Stays for later runs |
 | `--notify off\|generic\|text` | `off` | Show the browsers' notifications on your desktop (see [Notifications](#notifications)). Stays for later runs |
+| `--site NAME=URL` | — | Give one web site its own app menu entry, window and notifications (see [Sites](#sites)). Repeatable. Stays for later runs |
+| `--remove-site NAME` | — | Remove that entry again. Repeatable |
 | `--update` | — | Install the guest's updates now. Needs no browser |
 | `--diagnose` | — | Print the running VM's memory state: `free`, swap, the kernel's memory-pressure counters, memory messages from the journal (see [Memory](#memory)). Changes nothing |
 
@@ -161,6 +164,22 @@ A browser in the VM can't show a notification on its own: the VM has no notifica
 - **Several browsers open in one VM:** each notification is shown under the launcher of the browser that sent it. The VM says which one that was, so a compromised browser can only pass its notifications off as another browser's of the same VM.
 - **A click** on a notification does what your desktop does with the launcher's entry. It is not passed on to the site.
 - **Tested with** Firefox and Chromium on Fedora. Prisma Access Browser is not tested, and its managed policy may restrict notifications.
+
+## Sites
+
+`--site` gives one web site, such as a chat or mail service, its own entry in your app menu. It opens in a window of its own without tabs, which your desktop treats as a separate application, with its own icon and, with [`--notify`](#notifications), its own notifications.
+
+```
+./vm-browser.sh --name personal --site "Chat=https://chat.example.com/"
+./vm-browser.sh --name personal --remove-site Chat
+```
+
+- **Browser:** the site opens in a Chromium-based browser of the VM: the one named in the same run, otherwise the first one installed. Firefox has no equivalent.
+- **Same profile:** it is the browser you already use in that VM, with its sign-ins. It adds no isolation between sites: use [separate VMs](#one-vm-per-trust-level) for that.
+- **Browser already open:** the running browser opens the site's window, so it stays open as long as that browser's launcher does.
+- **Icon:** the site's `apple-touch-icon.png`, fetched by the VM and accepted only as a PNG of at most 512 KiB, otherwise the browser's icon.
+- **Notifications:** the VM says which site one came from. A false claim can only move a notification to another launcher of the same VM.
+- **Tested with** Chromium on Fedora. The window class of Chrome, Brave and Prisma Access Browser is assumed to follow the same pattern. If it doesn't, the window works but is listed without the site's icon.
 
 ## Memory
 
