@@ -216,6 +216,11 @@ kill "$s45" 2>/dev/null || true; rm -f "$R45/session.$s45"
 grep -q "because a browser is open" "$XDG_RUNTIME_DIR/run45.log" || fail "the run does not say why the VM still runs"
 pass "a run of the script shuts the VM down when no browser is open, and leaves it alone when one is (#45)"
 
+# #48: the VM has been restarted since its setup, so its compressed swap must be in use now.
+zram=$("${ASSH[@]}" 'swapon --show=NAME,SIZE --noheadings') || true
+grep -q zram <<< "$zram" || { "${ASSH[@]}" 'uname -r; modinfo -n zram; systemctl status systemd-zram-setup@zram0.service --no-pager; cat /etc/systemd/zram-generator.conf; sudo journalctl -b --no-pager | grep -i zram | tail -20' >&2 || true; fail "the VM has no zram swap after a restart"; }
+pass "the VM's zram swap is active after a restart: $zram"
+
 # --notify (#30): a page's notification in the VM's Firefox and Chromium reaches the desktop under
 # the launcher of the browser that sent it, as plain text, and goes away when the page closes it.
 # notify-send and gdbus are stubs that write down how they were called. Both browsers are open at
@@ -228,7 +233,7 @@ if [ -n "${E2E_SWAY:-}" ]; then
   VMB_KEEP_RUNNING=1 ./vm-browser.sh --name "$NAME" --notify text chromium > "$N/run.log" 2>&1 || { tail -20 "$N/run.log" >&2; fail "the run with --notify text failed"; }
   [ "$(cat "$D/notify.mode")" = text ] || fail "--notify is not kept"
   # The page may notify without asking (the browsers' own enterprise policies), as a user would allow it.
-  adm 'sudo bash -s' <<'GUEST' || fail "could not set the test's browser policies"
+  "${ASSH[@]}" 'sudo bash -s' <<'GUEST' || fail "could not set the test's browser policies"
 mkdir -p /etc/firefox/policies /etc/chromium/policies/managed
 echo '{"policies":{"Permissions":{"Notifications":{"Allow":["http://localhost:8000"]}},"OverrideFirstRunPage":"","DisableTelemetry":true}}' > /etc/firefox/policies/policies.json
 echo '{"DefaultNotificationsSetting":1}' > /etc/chromium/policies/managed/e2e.json
