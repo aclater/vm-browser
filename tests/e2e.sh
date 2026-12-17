@@ -26,6 +26,8 @@ cleanup() {
     "$HOME"/.local/share/icons/hicolor/*/apps/"vmb-$NAME-"*
 }
 [ -n "${E2E_KEEP:-}" ] || trap cleanup EXIT
+# The script shuts a VM down at the end of its run (#45); most checks below look into the VM after it.
+vmb() { VMB_KEEP_RUNNING=1 ./vm-browser.sh "$@"; }
 fail() { echo "E2E FAIL: $*" >&2; exit 1; }
 pass() { echo "E2E ok: $*"; }
 
@@ -38,7 +40,7 @@ if [ -n "${E2E_HOSTILE_SSH_CONFIG:-}" ]; then
   eval "$(ssh-agent -s)" >/dev/null
 fi
 
-./vm-browser.sh --name "$NAME" --memory 3 --cpus 2 "$@" firefox
+vmb --name "$NAME" --memory 3 --cpus 2 "$@" firefox
 L="$HOME/.local/bin/vmb-$NAME-firefox"
 [ -x "$L" ] || fail "no launcher at $L"
 grep -q '^Exec=' "$HOME/.local/share/applications/vmb-$NAME-firefox.desktop" || fail "no desktop entry"
@@ -114,7 +116,7 @@ fi
 if [ -n "${E2E_HOST_ADDR:-}" ]; then
   python3 -m http.server --bind "$E2E_HOST_ADDR" "$LPORT" >/dev/null 2>&1 & http_pid=$!
   sleep 1
-  ./vm-browser.sh --name "$NAME" --lan firefox >/dev/null || fail "the run with --lan failed"
+  vmb --name "$NAME" --lan firefox >/dev/null || fail "the run with --lan failed"
   "${ASSH[@]}" 'sudo nft list table inet vm_browser' | grep -q '10.0.0.0/8' && fail "--lan left the LAN blocked"
   [ "$(probe "$E2E_HOST_ADDR" "$LPORT")" = closed ] || fail "with --lan the guest reaches the desktop's address $E2E_HOST_ADDR"
   "${ASSH[@]}" 'sudo nft delete table inet vm_browser'
@@ -127,7 +129,7 @@ if [ -n "${E2E_HOST_ADDR:-}" ]; then
   fi
   kill "$http_pid" 2>/dev/null || true
   pass "with --lan the desktop's address $E2E_HOST_ADDR stays blocked (open without the guard)"
-  ./vm-browser.sh --name "$NAME" firefox >/dev/null || fail "the run without --lan failed"
+  vmb --name "$NAME" firefox >/dev/null || fail "the run without --lan failed"
   "${ASSH[@]}" 'sudo nft list table inet vm_browser' | grep -q '10.0.0.0/8' || fail "a run without --lan left the LAN open"
   if [ -n "${E2E_LAN_TARGET:-}" ]; then
     [ "$(probe "${E2E_LAN_TARGET%:*}" "${E2E_LAN_TARGET#*:}")" = closed ] || fail "after a run without --lan the guest reaches the LAN ($E2E_LAN_TARGET)"
@@ -169,7 +171,7 @@ printf '%%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Evil' 'Exec=/usr/bin/t
 /usr/share/applications/vmb-evil.desktop
 SPEC
   rpmbuild -bb --quiet --define "_topdir $R" "$R/evil.spec" >/dev/null 2>&1 || fail "could not build the test RPM"
-  if out=$(./vm-browser.sh --name "$NAME" --rpm "$R"/RPMS/noarch/vmb-evil-1-1.noarch.rpm 2>&1); then
+  if out=$(vmb --name "$NAME" --rpm "$R"/RPMS/noarch/vmb-evil-1-1.noarch.rpm 2>&1); then
     fail "a hostile .desktop Exec was accepted"
   fi
   grep -q 'refusing the start command' <<< "$out" || fail "hostile RPM failed for another reason: $out"
@@ -201,6 +203,18 @@ VMB_KEEP_RUNNING=1 launch --version >/dev/null || true
 ssh -F none -i "$D/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" \
   -p "$(cat "$D/port")" admin@127.0.0.1 'sudo nft list table inet vm_browser' >/dev/null || fail "the network guard is not loaded after a reboot"
 pass "the launcher starts the VM again; the network guard is loaded at boot"
+
+# #45: a run of the script on a persistent VM leaves it shut off, unless a browser is open.
+VMB_KEEP_RUNNING='' ./vm-browser.sh --name "$NAME" --update > "$XDG_RUNTIME_DIR/run45.log" 2>&1 || { tail -20 "$XDG_RUNTIME_DIR/run45.log" >&2; fail "the run with --update failed"; }
+[ "$(virsh domstate "$NAME")" = "shut off" ] || fail "the VM still runs after a run of the script with no browser open"
+grep -q "It is shut off" "$XDG_RUNTIME_DIR/run45.log" || fail "the run does not say that the VM is shut off"
+VMB_KEEP_RUNNING=1 launch --version >/dev/null || fail "the launcher did not start the VM after a run of the script"
+R45="${XDG_RUNTIME_DIR:-/tmp/vm-browser-$(id -u)}/vm-browser-$NAME"; sleep 900 & s45=$!; touch "$R45/session.$s45"   # an open launcher
+VMB_KEEP_RUNNING='' ./vm-browser.sh --name "$NAME" --update > "$XDG_RUNTIME_DIR/run45.log" 2>&1 || fail "the run with a browser open failed"
+kill "$s45" 2>/dev/null || true; rm -f "$R45/session.$s45"
+[ "$(virsh domstate "$NAME")" = running ] || fail "the run shut the VM down under an open browser"
+grep -q "because a browser is open" "$XDG_RUNTIME_DIR/run45.log" || fail "the run does not say why the VM still runs"
+pass "a run of the script shuts the VM down when no browser is open, and leaves it alone when one is (#45)"
 
 # #33: a VM restored from a saved memory state wakes with a stale clock. The guest corrects it
 # from the desktop's clock device, and the launcher waits for that before it starts the browser.
@@ -248,7 +262,7 @@ if [ -n "${E2E_AUDIO:-}" ]; then
     out=$(grep -v '\.monitor' <<< "$out" | grep -c "alsa_") || true
     if [ "$2" = 1 ]; then [ "$out" -gt 0 ]; else [ "$out" = 0 ]; fi
   }
-  ./vm-browser.sh --name "$NAME" --audio out >/dev/null || { tail -20 "$XDG_RUNTIME_DIR/pipewire.log" "$XDG_RUNTIME_DIR/wireplumber.log" >&2; fail "the run with --audio out failed"; }
+  vmb --name "$NAME" --audio out >/dev/null || { tail -20 "$XDG_RUNTIME_DIR/pipewire.log" "$XDG_RUNTIME_DIR/wireplumber.log" >&2; fail "the run with --audio out failed"; }
   { [ "$(cat "$D/audio")" = out ] && virsh dumpxml "$NAME" | grep -q "<codec type='output'/>" && virsh dumpxml "$NAME" | grep -q "<audio id='1' type='pipewire'"; } \
     || fail "--audio out: the VM's definition has no playback-only sound card on PipeWire"
   adm 'sudo dnf -y -q install pulseaudio-utils' >/dev/null || fail "could not install the test's player in the VM"
@@ -267,11 +281,11 @@ if [ -n "${E2E_AUDIO:-}" ]; then
   grep -q "vm-browser $NAME" "$XDG_RUNTIME_DIR/playing.json" \
     || { grep -E '"(node|media|application)\.name"' "$XDG_RUNTIME_DIR/playing.json" | sort -u >&2; fail "the VM's stream is not named after the VM on the desktop"; }
   pass "--audio out: what the browser account plays arrives at the desktop's PipeWire (peak $peak); the VM has no recording device"
-  ./vm-browser.sh --name "$NAME" --audio duplex >/dev/null || fail "the run with --audio duplex failed"
+  vmb --name "$NAME" --audio duplex >/dev/null || fail "the run with --audio duplex failed"
   guest_pcm | grep -q 'capture' || fail "--audio duplex: the guest has no recording device: $(guest_pcm)"
   guest_nodes sources 1 || fail "--audio duplex: the browser account's sound server has no sound-card input"
   pass "--audio duplex: the VM has a recording device"
-  ./vm-browser.sh --name "$NAME" --audio off >/dev/null || fail "the run with --audio off failed"
+  vmb --name "$NAME" --audio off >/dev/null || fail "the run with --audio off failed"
   { [ ! -e "$D/audio" ] && ! virsh dumpxml "$NAME" | grep -q '<sound' && virsh dumpxml "$NAME" | grep -q "<audio id='1' type='none'/>"; } || fail "--audio off left the VM a sound card"
   [ -z "$(guest_pcm)" ] || fail "--audio off: the guest still has a sound device: $(guest_pcm)"
   pass "--audio off: the sound card is gone"
@@ -282,7 +296,7 @@ fi
 # --camera off takes the device out of the definition again.
 [ ! -e /sys/bus/usb/devices ] || ! grep -qsx 1d6b /sys/bus/usb/devices/*/idVendor || ! grep -qsx fffe /sys/bus/usb/devices/*/idProduct \
   || fail "a USB device 1d6b:fffe is plugged in; the camera check needs an ID that is not"
-./vm-browser.sh --name "$NAME" --camera 1d6b:fffe > "$XDG_RUNTIME_DIR/camera.log" 2>&1 || { tail -20 "$XDG_RUNTIME_DIR/camera.log" >&2; fail "the run with --camera failed"; }
+vmb --name "$NAME" --camera 1d6b:fffe > "$XDG_RUNTIME_DIR/camera.log" 2>&1 || { tail -20 "$XDG_RUNTIME_DIR/camera.log" >&2; fail "the run with --camera failed"; }
 grep -q "starts without a camera" "$XDG_RUNTIME_DIR/camera.log" || fail "--camera: no note that the camera is not plugged in"
 { [ "$(cat "$D/camera")" = 1d6b:fffe ] && virsh dumpxml --inactive "$NAME" | grep -q "<vendor id='0x1d6b'/>" && virsh dumpxml --inactive "$NAME" | grep -q "<source startupPolicy='optional'"; } \
   || fail "--camera: the VM's definition has no optional USB device with that ID"
@@ -290,7 +304,7 @@ grep -q "starts without a camera" "$XDG_RUNTIME_DIR/camera.log" || fail "--camer
 adm 'id -nG browser' | tr ' ' '\n' | grep -qx video || fail "--camera: the browser account is not in the video group"
 adm 'modinfo uvcvideo' >/dev/null || fail "--camera: the guest has no camera driver"
 pass "--camera: a VM whose camera is unplugged starts without it; the guest has the driver and the browser account the video group"
-./vm-browser.sh --name "$NAME" --camera off >/dev/null || fail "the run with --camera off failed"
+vmb --name "$NAME" --camera off >/dev/null || fail "the run with --camera off failed"
 { [ ! -e "$D/camera" ] && ! virsh dumpxml --inactive "$NAME" | grep -q '<hostdev'; } || fail "--camera off left the VM a device of the desktop"
 pass "--camera off: the device is gone from the definition"
 # #46: automatic updates never restart the VM themselves, and the guest keeps its journal.
@@ -300,7 +314,7 @@ adm 'sudo test -d /var/log/journal/"$(cat /etc/machine-id)" && grep -qx Storage=
 pass "automatic updates do not restart the VM; the guest's journal is kept on disk"
 # --camera auto on a machine without a camera: the run stops before it changes the VM.
 if ! grep -qsx 0e /sys/bus/usb/devices/*:*/bInterfaceClass; then
-  ./vm-browser.sh --name "$NAME" --camera auto > "$XDG_RUNTIME_DIR/camera.log" 2>&1 && fail "--camera auto succeeded on a machine without a camera"
+  vmb --name "$NAME" --camera auto > "$XDG_RUNTIME_DIR/camera.log" 2>&1 && fail "--camera auto succeeded on a machine without a camera"
   grep -q "no USB camera found" "$XDG_RUNTIME_DIR/camera.log" || { tail -5 "$XDG_RUNTIME_DIR/camera.log" >&2; fail "--camera auto: no message that there is no camera"; }
   { [ ! -e "$D/camera" ] && ! virsh dumpxml --inactive "$NAME" | grep -q '<hostdev'; } || fail "--camera auto without a camera changed the VM"
   pass "--camera auto: without a camera the run stops and the VM is unchanged"
@@ -312,7 +326,7 @@ fi
 # own addresses, nor the LAN, while the internet works. A port named with --allow-port opens on
 # the LAN, not on the desktop. The helper stops with the VM, and --no-isolate undoes it all.
 NETRUN="${XDG_RUNTIME_DIR:-/tmp/vm-browser-$(id -u)}/vm-browser-$NAME"
-./vm-browser.sh --name "$NAME" --isolate >/dev/null || fail "the run with --isolate failed"
+vmb --name "$NAME" --isolate >/dev/null || fail "the run with --isolate failed"
 [ -S "$NETRUN/net.sock" ] || fail "--isolate: the helper's socket is missing"
 virsh dumpxml "$NAME" | grep -q '<interface' && fail "--isolate left the VM a libvirt network card"
 HOSTIP=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
@@ -335,7 +349,7 @@ grep -q 'meta nfproto ipv6 counter reject' "$NETRUN/rules.nft" || fail "the desk
 pass "--isolate: with the guard removed by root in the guest, the desktop${E2E_LAN_TARGET:+ and the LAN ($E2E_LAN_TARGET)} stay blocked; the internet works, IPv4 only"
 # --allow-port: the LAN target's port (if there is one) and the desktop's test port.
 ports=$LPORT${E2E_LAN_TARGET:+,${E2E_LAN_TARGET#*:}}
-./vm-browser.sh --name "$NAME" --allow-port "$ports" >/dev/null || fail "the run with --allow-port failed"
+vmb --name "$NAME" --allow-port "$ports" >/dev/null || fail "the run with --allow-port failed"
 grep -q "tcp dport { $ports } accept" "$NETRUN/rules.nft" || fail "--allow-port is not in the desktop's table"
 "${ASSH[@]}" 'sudo nft delete table inet vm_browser'
 iso_closed "with --allow-port $ports"
@@ -357,7 +371,7 @@ virsh destroy "$NAME" >/dev/null 2>&1 || true
 VMB_KEEP_RUNNING=1 launch --version | grep -q 'Mozilla Firefox' || fail "the launcher could not start the isolated VM again"
 [ -S "$NETRUN/net.sock" ] || fail "the launcher did not start the helper"
 pass "the helper stops with the VM, a VM started without it has no network, and the launcher starts both"
-./vm-browser.sh --name "$NAME" --no-isolate >/dev/null || fail "the run with --no-isolate failed"
+vmb --name "$NAME" --no-isolate >/dev/null || fail "the run with --no-isolate failed"
 { virsh dumpxml "$NAME" | grep -q "<backend type='passt'/>" && [ ! -e "$D/isolate.conf" ] && [ ! -e "$NETRUN/net.sock" ]; } || fail "--no-isolate left the VM isolated"
 "${SSH[@]}" 'curl -sSf -o /dev/null https://fedoraproject.org/' || fail "after --no-isolate the VM can't reach the internet"
 pass "--no-isolate: the default network is back"
@@ -367,7 +381,7 @@ pass "--no-isolate: the default network is back"
 # write into the base, and refuse while the VM runs.
 stopped() { for _ in $(seq 1 100); do [ "$(virsh domstate "$NAME")" = "shut off" ] && return 0; sleep 3; done; return 1; }
 virsh shutdown "$NAME" >/dev/null; stopped || fail "the VM did not shut down"
-./vm-browser.sh --name "$NAME" --disposable >/dev/null || fail "the run with --disposable failed"
+vmb --name "$NAME" --disposable >/dev/null || fail "the run with --disposable failed"
 [ "$(stat -c %a "$D/base.qcow2" 2>/dev/null)" = 400 ] || fail "--disposable left no read-only base.qcow2"
 qemu-img info -U "$D/disk.qcow2" | grep -qx "backing file: $D/base.qcow2" || fail "disk.qcow2 is not an overlay on the base"
 [ "$(virsh domstate "$NAME")" = "shut off" ] || fail "the VM still runs after the maintenance run"
@@ -376,7 +390,7 @@ VMB_KEEP_RUNNING=1 launch --version >/dev/null || fail "the launcher could not s
 "${SSH[@]}" 'touch ~/planted' || fail "could not write a file as the browser user"
 "${ASSH[@]}" 'sudo touch /etc/planted && sudo systemctl disable --quiet vm-browser-netguard.service' || fail "could not change the VM as root"
 "${ASSH[@]}" 'grep -qx "reboot = never" /etc/dnf/automatic.conf' || fail "the maintenance run's change is not in the session (base not written)"
-if ./vm-browser.sh --name "$NAME" --update >/dev/null 2>&1; then fail "a maintenance run went ahead while the VM was running"; fi
+if vmb --name "$NAME" --update >/dev/null 2>&1; then fail "a maintenance run went ahead while the VM was running"; fi
 pass "a maintenance run refuses while the VM runs; the session starts with the base's changes"
 launch --version >/dev/null || fail "the launcher failed"
 stopped || fail "the disposable VM did not shut down after its last launcher closed"
@@ -388,10 +402,10 @@ VMB_KEEP_RUNNING=1 launch --version >/dev/null || fail "the launcher could not s
 pass "the next session starts clean: the browser user's and root's changes are gone, the guard is back"
 virsh shutdown "$NAME" >/dev/null; stopped || fail "the VM did not shut down"
 before=$(stat -c %Y "$D/base.qcow2")
-./vm-browser.sh --name "$NAME" --update >/dev/null || fail "the --update run failed"
+vmb --name "$NAME" --update >/dev/null || fail "the --update run failed"
 { [ "$(stat -c %Y "$D/base.qcow2")" != "$before" ] && [ "$(stat -c %a "$D/base.qcow2")" = 400 ]; } || fail "--update did not write the base"
 [ "$(virsh domstate "$NAME")" = "shut off" ] || fail "the VM still runs after --update"
 pass "--update installs updates into the base and leaves the VM shut off"
-./vm-browser.sh --name "$NAME" --persistent >/dev/null || fail "the run with --persistent failed"
+vmb --name "$NAME" --persistent >/dev/null || fail "the run with --persistent failed"
 { [ ! -e "$D/base.qcow2" ] && ! qemu-img info -U "$D/disk.qcow2" | grep -q '^backing file:'; } || fail "--persistent left an overlay"
 pass "--persistent: the base is the VM's disk again"

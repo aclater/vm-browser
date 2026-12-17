@@ -554,10 +554,7 @@ abort_maintenance() {
 end_maintenance() {
   [ -n "$MAINT" ] || return 0
   log "Shutting VM $NAME down and saving this run's changes as its installed system"
-  for _ in $(seq 1 360); do   # up to an hour
-    vm 'systemctl is-active dnf5-automatic.service dnf-automatic.service | grep -qxE "activating|active|deactivating|reloading"' 2>/dev/null || break
-    sleep 10
-  done
+  wait_updates
   virsh shutdown "$NAME" >/dev/null
   local t=0
   until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
@@ -576,6 +573,59 @@ end_maintenance() {
   fresh_overlay || die "could not make an overlay on $DIR/base.qcow2"
   flock -u 8
   rm -f "$RUN/maintenance"; trap - EXIT
+}
+# wait_updates: waits for an automatic update that is running in the VM, up to an hour, so that a
+# shutdown doesn't cut it off.
+wait_updates() {
+  local i
+  for i in $(seq 1 360); do
+    vm 'systemctl is-active dnf5-automatic.service dnf-automatic.service | grep -qxE "activating|active|deactivating|reloading"' 2>/dev/null || return 0
+    [ $((i % 6)) -ne 1 ] || echo "   the VM is installing its automatic updates; waiting for them"
+    sleep "${VMB_UPDATE_POLL:-10}"
+  done
+}
+# end_run: the end of a run on a persistent VM (#45). With no browser open, nothing would ever shut
+# the VM down: it would stay online, and hold the camera and the microphone it has. So it is shut
+# down here as a launcher does after the last browser closes: under the launchers' lock, after a
+# running update, and switched off if it ignores the request for 2 minutes. A VM with a browser
+# open is left alone, and VMB_KEEP_RUNNING=1 keeps the VM up, as it does for launchers.
+# end_run sets VM_STATE, for the last line of the run: "shut off", "open" or "kept".
+end_run() {
+  VM_STATE="shut off"
+  if [ -n "$MAINT" ]; then end_maintenance; return 0; fi
+  if [ -n "${VMB_KEEP_RUNNING:-}" ]; then VM_STATE=kept; return 0; fi
+  run_dir
+  if open_sessions; then VM_STATE=open; return 0; fi
+  log "Shutting VM $NAME down: no browser of it is open"
+  wait_updates
+  exec 8>"$RUN/lock"; flock -w 120 8 || die "could not lock $RUN/lock"
+  if open_sessions; then VM_STATE=open; flock -u 8; return 0; fi
+  virsh shutdown "$NAME" >/dev/null 2>&1 || true
+  flock -u 8   # a launcher opened from here on waits for the shutdown and starts the VM again
+  for _ in $(seq 1 "${VMB_SHUTDOWN_WAIT:-120}"); do
+    [ "$(virsh domstate "$NAME" 2>/dev/null)" != "shut off" ] || break
+    sleep 1
+  done
+  flock -w 120 8 || die "could not lock $RUN/lock"
+  if open_sessions; then VM_STATE=open
+  else
+    if [ "$(virsh domstate "$NAME" 2>/dev/null)" != "shut off" ]; then
+      echo "WARNING: VM $NAME did not shut down; switching it off" >&2; virsh destroy "$NAME" >/dev/null 2>&1 || true
+    fi
+    net_down
+  fi
+  flock -u 8
+}
+# vm_state_text: VM_STATE in words, with what a running VM holds.
+vm_state_text() {
+  local held=""
+  [ "$(camera_id)" = off ] || held=", holding the camera"
+  [ "$(audio_mode)" != duplex ] || held+=", able to record the microphone"
+  case "$VM_STATE" in
+    "shut off") echo "It is shut off; opening a browser starts it";;
+    open) echo "It is running$held, because a browser is open; it shuts down when the last one closes";;
+    kept) echo "It is still running$held (VMB_KEEP_RUNNING). To stop it: virsh -c qemu:///session shutdown $NAME";;
+  esac
 }
 # setup_updates: automatic updates never reboot the VM themselves (#46). dnf-automatic's reboot is
 # "shutdown -r +5" with a warning nobody sees: for five minutes no browser could be started, then
@@ -1734,13 +1784,14 @@ main() {
     echo "WARNING: could not rewrite the launcher for $p" >&2
   done
   local used; used=$(vm 'df -h / | tail -1' | awk '{print $3" used of "$2}' | clean_text)
-  end_maintenance
+  end_run
   [ "$(audio_mode)" = off ] || echo "Sound: $(audio_mode) (through this desktop's PipeWire, as the stream 'vm-browser $NAME')"
   [ "$(camera_id)" = off ] || echo "Camera: USB device $(camera_id), the VM's while the VM runs"
   if is_disposable; then
     log "Done. VM $NAME is disposable and shut off: each session starts from its installed system ($used; file $(du -h "$DIR/base.qcow2" | cut -f1))"
   else
     log "Done. VM $NAME: $used; disk file $(du -h "$DIR/disk.qcow2" | cut -f1)"
+    vm_state_text
   fi
   how_to_open
 }

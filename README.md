@@ -110,6 +110,7 @@ The script registers the VM with the key.
 
 - **Open a browser:** use its menu entry. The VM starts automatically.
 - **Close it:** when the last browser window of a VM closes, the VM shuts down, after any update running in it has finished (a disposable VM doesn't wait: it loses the update anyway). A VM that hasn't shut down two minutes after being asked is switched off, since a compromised VM could ignore the request. To keep it running, start the launcher with `VMB_KEEP_RUNNING=1`, and stop it by hand with `virsh -c qemu:///session shutdown <vm>`.
+- **After a run of the script** the VM is shut down too, unless one of its browsers is open, so an idle VM isn't online and doesn't keep your camera or microphone. `VMB_KEEP_RUNNING=1 ./vm-browser.sh …` leaves it running. The last lines of a run say which it is.
 - **Update a VM by hand:** `./vm-browser.sh --name <vm> --update`.
 - **Admin shell:** `ssh -F none -i ~/.local/share/vm-browser/<vm>/id_ed25519 -o UserKnownHostsFile=~/.local/share/vm-browser/<vm>/known_hosts -p <port> admin@127.0.0.1` (the port is in `~/.local/share/vm-browser/<vm>/port`).
 - **Remove a VM:**
