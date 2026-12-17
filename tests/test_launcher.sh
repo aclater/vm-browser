@@ -229,3 +229,31 @@ check "a VM that is shut down when its last browser closes is not restarted firs
   bash -c "restart_env && PATH=\$T/rstubs:\$PATH NEEDS_RESTART=1 $L 2>/dev/null && grep -qx shutdown \$T/calls && ! grep -qx reboot \$T/calls"
 check "automatic updates never restart a VM themselves, persistent or disposable, and the guest keeps its journal" \
   bash -c 'source ./vm-browser.sh; UPDATE=0; for w in 0 1; do WANT_DISPOSABLE=$w; out=$(vmsh() { cat; }; setup_updates); grep -q "reboot = never" <<< "$out" && ! grep -q when-needed <<< "$out" && grep -q "Storage=persistent" <<< "$out" && grep -q "SystemMaxUse=100M" <<< "$out" || exit 1; done'
+
+# The guest's clock watcher (written by setup_clock): it restarts chronyd when chrony's reading of
+# the desktop's clock (source PHC0) is more than a second off. What chronyc prints is read only as
+# a number. Run here with stub chronyc, systemctl, logger and sleep; the stub sleep ends the loop
+# on its second call.
+watch_run() {   # watch_run OFFSET: runs the watcher once; $T/watch/calls lists systemctl and logger calls
+  rm -rf "${T:?}/watch"; mkdir -p "$T/watch/bin"
+  bash -c 'source ./vm-browser.sh; vmsh() { cat; }; setup_clock' | sed -n "/<<'WATCH'/,/^WATCH\$/p" | sed '1d;$d' > "$T/watch/watcher"
+  [ -s "$T/watch/watcher" ] || return 1
+  printf '#!/bin/bash\nprintf "%%s\\n" "$OFFSET_LINE"\n' > "$T/watch/bin/chronyc"
+  printf '#!/bin/bash\necho "$(basename "$0") $*" >> "%s/watch/calls"\n' "$T" > "$T/watch/bin/systemctl"
+  cp "$T/watch/bin/systemctl" "$T/watch/bin/logger"
+  printf '#!/bin/bash\nn=$(cat "%s/watch/n" 2>/dev/null || echo 0); echo $((n+1)) > "%s/watch/n"; [ "$n" -lt 1 ]\n' "$T" "$T" > "$T/watch/bin/sleep"
+  chmod +x "$T"/watch/bin/*
+  : > "$T/watch/calls"
+  OFFSET_LINE=$1 PATH="$T/watch/bin:$PATH" bash "$T/watch/watcher" || true   # the stub sleep ends the loop with a failure
+}
+export -f watch_run
+check "the clock watcher restarts chronyd when the desktop clock reading is off by more than a second" \
+  bash -c 'watch_run "#,*,PHC0,0,0,377,0,-3600.5,0.0" && grep -q "^systemctl restart chronyd" $T/watch/calls && grep -q "^logger " $T/watch/calls'
+check "the clock watcher restarts chronyd for an offset far in the future too" \
+  bash -c 'watch_run "#,*,PHC0,0,0,377,0,86400,0.0" && grep -q "^systemctl restart chronyd" $T/watch/calls'
+check "the clock watcher leaves a small offset alone" \
+  bash -c 'watch_run "#,*,PHC0,0,0,377,0,0.4,0.0" && [ ! -s $T/watch/calls ]'
+check "the clock watcher ignores an offset reported by another source" \
+  bash -c 'watch_run "^,*,time.example,2,6,377,0,-3600,0.0" && [ ! -s $T/watch/calls ]'
+check "the clock watcher never acts on text that is not a number" \
+  bash -c "watch_run '#,*,PHC0,0,0,377,0,a[\$(touch \$T/pwned)],0.0' && [ ! -e \$T/pwned ] && [ ! -s \$T/watch/calls ]"

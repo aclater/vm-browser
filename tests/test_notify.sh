@@ -52,7 +52,9 @@ for m in off generic text; do check "--notify $m is accepted" bash -c 'source ./
 fails "--notify with another mode is refused" bash -c 'source ./vm-browser.sh; parse_args --notify full firefox'
 fails "--notify without a value is refused" bash -c 'source ./vm-browser.sh; parse_args firefox --notify'
 check "--notify alone is enough for an existing VM" bash -c 'source ./vm-browser.sh; parse_args --notify text'
-check "the guest service is valid Python" bash -c 'source ./vm-browser.sh; notifyd_source | python3 -I -c "import ast,sys; ast.parse(sys.stdin.read())"'
+if command -v python3 >/dev/null; then
+  check "the guest service is valid Python" bash -c 'source ./vm-browser.sh; notifyd_source | python3 -I -c "import ast,sys; ast.parse(sys.stdin.read())"'
+else echo "skip the guest service is valid Python: no python3 here"; fi
 mode_launcher() {
   rm -rf "${T:?}/home"; mkdir -p "$T/home"
   HOME=$T/home bash -c 'source ./vm-browser.sh; NOTIFY=$1 NAME=testvm DIR=$T/home KEYF=$T/key BKEYF=$T/bkey KH=$T/kh PORT=2299
