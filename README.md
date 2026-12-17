@@ -66,7 +66,7 @@ You need a Fedora or RHEL 10 desktop running Wayland, with KVM, 8 GB of free mem
 ./vm-browser.sh --name personal --rpm ~/Downloads/some-browser.x86_64.rpm
 ```
 
-Each browser gets a menu entry called **"&lt;Browser name&gt; (&lt;VM name&gt;)"** and a script in `~/.local/bin/vmb-<vm>-<package>`. Run the script again with more browsers to add them to an existing VM.
+Each browser gets a menu entry called **"&lt;Browser name&gt; (&lt;VM name&gt;)"** and a script in `~/.local/bin/vmb-<vm>-<package>`. Run the script again with more browsers to add them to an existing VM. Such a run never reinstalls the VM: it only adds what is missing, and says so before each step that downloads something in the VM, which can take a few minutes.
 
 ### One VM per trust level
 

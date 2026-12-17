@@ -8,8 +8,9 @@ usage() { cat <<'EOF'
 Usage: vm-browser.sh [options] [BROWSER...]
 
 Browsers: chrome  chromium  brave  firefox  prisma
-  (run again with more browsers to add them to an existing VM. Browsers in one VM share
-   one account and can read each other's data: use --name for one VM per trust level)
+  (run again with more browsers to add them to an existing VM. Such a run never reinstalls
+   the VM, it only adds what is missing. Browsers in one VM share one account and can read
+   each other's data: use --name for one VM per trust level)
 
 Options:
   --os fedora|rhel     Distribution (default: fedora)
@@ -381,8 +382,24 @@ SSHOPT=(-F none -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=
 load_port() { PORT=$(cat "$DIR/port"); SSH=(ssh "${SSHOPT[@]}" -i "$KEYF" -o ConnectTimeout=5 -o UserKnownHostsFile="$KH" -p "$PORT"); }
 vm()   { "${SSH[@]}" admin@127.0.0.1 "$@"; }
 vmsh() { "${SSH[@]}" admin@127.0.0.1 "sudo bash -s $(printf '%q ' "$@")"; }   # run a root script from stdin, args quoted
+SSH=()
+# guest_has COMMAND: true if COMMAND succeeds in the VM. slow_step TEXT: the heading before a step
+# that installs packages in the VM; the steps print it only when they have something to install
+# (#44: without it a download of minutes looks like a hang).
+guest_has() { vm "$1" >/dev/null 2>&1; }
+slow_step() { log "$* (this can take a few minutes)"; }
+# wait_vm: until the VM has finished booting, up to 30 minutes (VMB_BOOT_WAIT, in seconds; the
+# first boot of a new VM sets it up). Says so if the VM isn't ready at once, then every 30 s.
 wait_vm() {
-  for _ in $(seq 1 180); do vm 'systemctl is-system-running --wait >/dev/null 2>&1; echo READY' 2>/dev/null | grep -q READY && return 0; sleep 5; done
+  local began=$SECONDS told=0
+  guest_has 'systemctl is-system-running | grep -qxE "running|degraded"' && return 0
+  log "Waiting for VM $NAME to start"
+  while [ $((SECONDS - began)) -lt "${VMB_BOOT_WAIT:-1800}" ]; do
+    # The limit ends a question the VM takes too long over, so the line below keeps coming.
+    timeout 25 "${SSH[@]}" admin@127.0.0.1 'systemctl is-system-running --wait >/dev/null 2>&1; echo READY' 2>/dev/null | grep -q READY && return 0
+    if [ $((SECONDS - began - told)) -ge 30 ]; then told=$((SECONDS - began)); echo "   still waiting ($told s)"; fi
+    sleep "${VMB_BOOT_POLL:-5}"
+  done
   die "VM did not come up (virsh console $NAME)"
 }
 reboot_vm() { vm 'sudo systemctl reboot' >/dev/null 2>&1 || true; sleep 20; wait_vm; }
@@ -391,7 +408,11 @@ reboot_vm() { vm 'sudo systemctl reboot' >/dev/null 2>&1 || true; sleep 20; wait
 # systemd-pam: see base_setup. libglvnd-gles: without it the browser's file chooser (GTK 4, no
 # portal in the VM) aborts the whole browser when it opens, because GTK needs libGLESv2.
 GUEST_PKGS="systemd-pam libglvnd-gles"
-ensure_guest_packages() { vm "rpm -q $GUEST_PKGS" >/dev/null 2>&1 || vmsh <<< "dnf -y -q install $GUEST_PKGS"; }
+ensure_guest_packages() {
+  guest_has "rpm -q $GUEST_PKGS" && return 0
+  slow_step "Installing missing packages in the VM"
+  vmsh <<< "dnf -y -q install $GUEST_PKGS"
+}
 
 base_setup() {
   log "Preparing the VM (updates, display support, automatic updates)"
@@ -574,7 +595,7 @@ if [ ! -f /etc/systemd/journald.conf.d/vm-browser.conf ]; then
   systemctl restart systemd-journald && journalctl --flush || true
 fi
 EOF
-  if [ "$UPDATE" = 1 ]; then log "Installing updates"; vmsh <<< 'dnf -y -q upgrade'; fi
+  if [ "$UPDATE" = 1 ]; then slow_step "Installing updates in the VM"; vmsh <<< 'dnf -y -q upgrade'; fi
 }
 
 # setup_clock: a VM that was paused (the desktop slept, or libvirt saved the VM's memory at
@@ -588,6 +609,7 @@ EOF
 # clock and restarts chronyd when the two differ by more than a second. The launcher waits for
 # the result before it starts the browser.
 setup_clock() {
+  guest_has 'rpm -q chrony' || slow_step "Clock: installing chrony in the VM"
   vmsh <<'EOF'
 set -e
 rpm -q chrony >/dev/null 2>&1 || dnf -y -q install chrony
@@ -656,6 +678,7 @@ setup_netguard() {
   log "Network guard (desktop loopback and own addresses blocked; LAN $([ "$LAN" = 1 ] && echo allowed || echo blocked))"
   local tcp="" udp=""
   if is_isolated; then tcp=$(conf_get ALLOW_TCP); udp=$(conf_get ALLOW_UDP); fi
+  guest_has 'rpm -q nftables' || slow_step "Network guard: installing nftables in the VM"
   vmsh "$LAN" "$addrs" "$tcp" "$udp" <<'EOF'
 set -e
 rpm -q nftables >/dev/null 2>&1 || dnf -y -q install nftables
@@ -1040,6 +1063,7 @@ switch_audio() {
 setup_audio() {
   [ "$(audio_mode)" != off ] || return 0
   local rc=0
+  guest_has 'rpm -q pipewire pipewire-pulseaudio wireplumber && modinfo snd_hda_intel' || slow_step "Sound: installing PipeWire and the sound driver in the VM"
   vmsh <<'EOF' || rc=$?
 set -e
 rpm -q pipewire pipewire-pulseaudio wireplumber >/dev/null 2>&1 || dnf -y -q install pipewire pipewire-pulseaudio wireplumber
@@ -1090,6 +1114,7 @@ switch_memory() {
 # zram module, is told so and goes on without it.
 setup_zram() {
   local rc=0
+  guest_has 'rpm -q zram-generator' || slow_step "Memory: installing zram-generator in the VM"
   vmsh <<'EOF' || rc=$?
 rpm -q zram-generator >/dev/null 2>&1 || dnf -y -q install zram-generator || exit 42
 if ! grep -q '^# vm-browser zram$' /etc/systemd/zram-generator.conf 2>/dev/null; then
@@ -1252,6 +1277,7 @@ switch_camera() {
 setup_camera() {
   [ "$(camera_id)" != off ] || return 0
   local rc=0
+  guest_has 'modinfo uvcvideo' || slow_step "Camera: installing the camera driver in the VM"
   vmsh <<'EOF' || rc=$?
 set -e
 id -nG browser | tr ' ' '\n' | grep -qx video || usermod -aG video browser
@@ -1295,7 +1321,7 @@ EOF
 
 install_browser() {
   local b=$1
-  log "Installing $b"
+  slow_step "Installing $b in the VM, or updating it"
   case "$b" in
     chrome) vmsh <<'EOF'
 set -e
@@ -1334,7 +1360,7 @@ install_rpm() {
   local f=$1 pkg
   pkg=$(rpm -qp --qf '%{NAME}' "$f" 2>/dev/null) || die "not an RPM: $f"
   safe_word "$pkg" || die "refusing package name $(printf '%q' "$pkg") in $f"
-  log "Installing $pkg from $(basename "$f")"
+  slow_step "Installing $pkg from $(basename "$f") in the VM"
   [ "$pkg" = prisma-access-browser-stable ] && prisma_prereqs
   # Copied into a new folder only admin can open, not a fixed name in a shared folder, where the
   # browser user could plant a file of its own for root to install. (On disk: /tmp is in RAM.)
@@ -1716,6 +1742,16 @@ main() {
   else
     log "Done. VM $NAME: $used; disk file $(du -h "$DIR/disk.qcow2" | cut -f1)"
   fi
+  how_to_open
+}
+# how_to_open: this script never opens a browser, so it says how to (#44).
+how_to_open() {
+  local f n; f=$(compgen -G "$HOME/.local/share/applications/vmb-$NAME-*.desktop" | sort) || return 0
+  echo "To open a browser, use your app menu, or run:"
+  while read -r f; do
+    n=$(basename "$f" .desktop); [ -x "$HOME/.local/bin/$n" ] || continue
+    printf '  %s  (%s)\n' "$HOME/.local/bin/$n" "$(sed -n 's/^Name=//p' "$f" | head -1 | clean_text)"
+  done <<< "$f"
 }
 
 # Run only when executed, not when sourced (tests/run.sh sources it to test single functions).
