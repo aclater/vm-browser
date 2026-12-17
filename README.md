@@ -4,16 +4,27 @@
 [![CodeQL](https://github.com/aclater/vm-browser/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/aclater/vm-browser/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/aclater/vm-browser/badge)](https://scorecard.dev/viewer/?uri=github.com/aclater/vm-browser)
 
-Run a web browser inside a small, isolated Fedora or RHEL virtual machine, with its window on your normal Linux desktop.
+vm-browser runs web browsers inside a dedicated KVM virtual machine and shows their windows on your Wayland desktop. It is a single Bash script for Fedora and RHEL desktops. It creates a small Fedora or RHEL guest in your own libvirt session, so the VM runs without root on the desktop, installs the browser you choose from its vendor's or distribution's repository, and writes a launcher and an app menu entry for it.
 
-The browser and anything it installs stay inside the VM: root services, kernel hooks, repository jobs and system changes. That suits browsers whose installers change more than you'd like on your workstation, such as enterprise browsers with their own protection services, as well as everyday browsing you want kept apart.
+The launcher starts the VM if it isn't running, connects to it over SSH on the loopback interface with a pinned host key, and forwards the browser's Wayland windows with [waypipe](https://gitlab.freedesktop.org/mstoeckl/waypipe), so they sit next to your other windows. When the last browser window closes, the VM shuts down.
+
+**What keeps the browser apart from your desktop:**
+
+- **System changes stay in the VM:** root services, kernel hooks, repository jobs and whatever else a browser's installer brings. That suits enterprise browsers with their own protection services as well as everyday browsing.
+- **Accounts:** the browser runs as an unprivileged guest user with no `sudo`. Administration uses a separate account with its own SSH key.
+- **Network:** nftables rules in the guest block your desktop and your local network. [`--isolate`](#isolated-vms) enforces this on the desktop instead, where even root in the guest can't change it.
+- **Guest data is treated as hostile:** application names, commands and icons the VM reports are validated before they reach a file or a command on the desktop.
+- **Devices are opt-in:** [sound](#sound) goes through your desktop's PipeWire, and a [USB camera](#camera) is passed through only if you ask for it.
+- **Disposable sessions:** with [`--disposable`](#disposable-vms), each session runs on a temporary qcow2 overlay over a read-only base image, and its changes are discarded when the VM stops.
+
+Browsers in one VM share an account and can read each other's data, so keep work and personal browsing in [separate VMs](#one-vm-per-trust-level). A focused browser window can still read your clipboard: see [Notes and limitations](#notes-and-limitations). [How it works](#how-it-works) has the details.
+
+**What it supports:**
 
 - **Browsers:** Google Chrome, Chromium, Brave, Firefox and Prisma Access Browser, or any browser RPM you pass with `--rpm`.
 - **Guest OS:** Fedora or RHEL, from a cloud/KVM image or an unattended install from an installer ISO.
-- **No root needed** after installing a few packages. Everything runs in your own libvirt session.
-- **Small:** about 3–5 GB of disk and roughly 1 GB of RAM with a few tabs open.
-- **Runs only while used:** the VM starts when you open a browser and shuts down when you close the last one.
-- **Self-updating:** while it runs, the VM installs OS and browser updates daily.
+- **Footprint:** about 3–5 GB of disk and roughly 1 GB of RAM with a few tabs open.
+- **Updates:** while it runs, the VM installs OS and browser updates daily.
 
 ## Quick start
 
