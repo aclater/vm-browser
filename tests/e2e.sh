@@ -244,7 +244,7 @@ const who = new URLSearchParams(location.search).get("who");
 setTimeout(() => { const n = new Notification("Title of " + who, {body: "<b>bold</b> & more"}); setTimeout(() => n.close(), 6000); }, 4000);
 </script>
 GUEST
-  "${SSH[@]}" 'cd ~/e2e && setsid python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null & sleep 1'
+  "${SSH[@]}" 'cd ~/e2e || exit; setsid python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null & sleep 1'
   nlaunch() {   # nlaunch PACKAGE WHO: opens the page in that browser and waits for its notification and its withdrawal
     local n
     PATH="$N/bin:$PATH" VMB_KEEP_RUNNING=1 "$HOME/.local/bin/vmb-$NAME-$1" "http://localhost:8000/n.html?who=$2" > "$N/$2.log" 2>&1 & npids+=" $!"
@@ -266,7 +266,7 @@ GUEST
   "${SSH[@]}" 'pgrep -f "[v]m-browser-notifyd" >/dev/null' && fail "the notification service runs on with no launcher open"
   # --site (#31): the site's own launcher opens an app window with the window class its menu entry
   # names, and the site's notifications are shown under it, not under Chromium's.
-  "${SSH[@]}" 'cd ~/e2e && setsid python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null & sleep 1'
+  "${SSH[@]}" 'cd ~/e2e || exit; setsid python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null & sleep 1'
   VMB_KEEP_RUNNING=1 ./vm-browser.sh --name "$NAME" --site "E2E Site=http://localhost:8000/n.html?who=site" > "$N/run.log" 2>&1 || { tail -20 "$N/run.log" >&2; fail "the run with --site failed"; }
   wmclass=$(sed -n 's/^StartupWMClass=//p' "$HOME/.local/share/applications/vmb-$NAME-site-e2e-site.desktop")
   npids=""
