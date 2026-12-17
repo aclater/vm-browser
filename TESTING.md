@@ -2,6 +2,23 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Notifications, site launchers and the end of a run (#30, #31, #45, #48), tested 2026-12-17
+
+`tests/e2e.sh` on GitHub's runner, with a Fedora 44 guest from the cloud image, Firefox 162.0 and the distribution's Chromium, shown on a headless Sway. `notify-send` and `gdbus` on the desktop side are stand-ins that record how they are called.
+
+| Scenario | Result |
+|---|---|
+| `--notify text`: a page in the VM's Firefox sends a notification; it arrives under Firefox's launcher, with its markup as plain text, and goes away when the page closes it | pass |
+| The same in Chromium while Firefox is open, so one launcher relays for both: it arrives under Chromium's launcher | pass |
+| The notification service in the VM ends with the launchers; `--notify off` is written into the launcher | pass |
+| `--site`: the site's launcher opens an app window with the app ID its menu entry names (`chrome-localhost__n.html-Default`); the site's notification arrives under that launcher; `--remove-site` removes it | pass |
+| A run with no browser open shuts the VM down; a run with one open leaves it alone | pass |
+| The compressed swap is in use after a restart and after a run of the script on the running VM | pass; before the fix such a run turned it off |
+
+The guest's notification service was also run twice at once on a private D-Bus on a Fedora 45 desktop: the second one waited and took over when the first ended.
+
+Not tested: how a real desktop shows the notifications, RHEL guests, Chrome, Brave and Prisma Access Browser with `--notify` or `--site`, and a site that has an icon of its own.
+
 ## A VM that restarts under the launcher (#46), tested 2026-12-09
 
 On a Fedora 45 desktop (GNOME), with a new Fedora 44 VM built by the changed script (OpenSSH 10 in the guest, default `PerSourcePenalties`):
