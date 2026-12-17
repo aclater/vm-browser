@@ -16,6 +16,8 @@ cat > "$T/stubs/ssh" <<'STUB'
 #!/bin/bash
 printf '%s\n' ssh "$@" -- >> "$T/calls"
 case "${*: -1}" in *is-active*) exit "${UPDATE_RUNNING:-1}";; esac
+# The launcher's memory check (GUEST_MEMINFO) and its probe of a VM whose link dropped (PROBE_EXIT).
+case "${*: -1}" in *meminfo*) if [ -n "${GUEST_MEMINFO_FILE:-}" ]; then cat "$GUEST_MEMINFO_FILE"; else printf '%s\n' "${GUEST_MEMINFO-}"; fi; exit 0;; true) exit "${PROBE_EXIT:-0}";; esac
 # The launcher's clock check: GUEST_CLOCK is what the VM answers ("now" = the desktop's time).
 case "$*" in *" date +%s") [ "${GUEST_CLOCK-}" != now ] || GUEST_CLOCK=$(date +%s); printf '%s\n' "${GUEST_CLOCK-}";; esac
 STUB
