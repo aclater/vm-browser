@@ -2,6 +2,10 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## A failing run says where, and waits end (hardening), tested 2026-12-18
+
+`tests/test_robust.sh` has 6 checks: a command that fails unhandled in a run is reported with the line, the step (the last heading printed) and the command, and ends the run; a failure that its caller handles, or that happens in a subshell, prints nothing; a VM that shuts down ends the wait at once; one that does not ends the run after `SHUTDOWN_WAIT` and says what stays unchanged. The three copies of that wait are one function. ShellCheck now also runs the optional checks quote-safe-variables and add-default-case (`.shellcheckrc`). The guard rules, the helper and the new-VM definitions were captured for the three `--network` modes before and after and are identical. `tests/e2e.sh` on GitHub's runner covers the shutdown paths through its whole run.
+
 ## Changing a VM's definition with virt-xml (--audio, --camera, --network), tested 2026-12-18
 
 The script used to edit the stored domain XML of an existing VM with sed. It now reads it with `virsh dumpxml --xpath` and changes it with `virt-xml` (package virt-install).

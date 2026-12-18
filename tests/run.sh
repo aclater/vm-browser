@@ -14,7 +14,7 @@ export T
 run_check() {
   local want=$1 name=$2; shift 2
   local out rc; out=$("$@" 2>&1); rc=$?
-  if { [ "$want" = ok ] && [ $rc -eq 0 ]; } || { [ "$want" = fail ] && [ $rc -ne 0 ]; }; then
+  if { [ "$want" = ok ] && [ "$rc" -eq 0 ]; } || { [ "$want" = fail ] && [ "$rc" -ne 0 ]; }; then
     PASS=$((PASS+1)); printf 'ok   %s\n' "$name"
   else
     FAIL=$((FAIL+1)); printf 'FAIL %s (exit %s)\n%s\n' "$name" "$rc" "$out" | sed '2,$s/^/     /'

@@ -22,7 +22,7 @@ agentfiles_ok() (
   ! LC_ALL=C grep -aiE '(^|/)(AGENTS|CLAUDE)(\.[^/]*)?\.md$' "$T/agentfiles.list" | grep -vxE 'AGENTS\.md|CLAUDE\.md' ||
     bad "agent instruction files other than ./AGENTS.md and ./CLAUDE.md"
   ! LC_ALL=C grep -aiE '(^|/)(\.claude(/|$)|\.mcp\.json$)' "$T/agentfiles.list" || bad "agent settings, hooks or MCP configuration"
-  exit $rc
+  exit "$rc"
 )
 # agentfiles_with CMD: runs agentfiles_ok on a copy of the two files changed by CMD. With
 # GIT=1 the copy is a git checkout and CMD decides what is tracked.

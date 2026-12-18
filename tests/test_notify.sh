@@ -48,7 +48,7 @@ check "no more open notifications than the cap are tracked" \
   bash -c 'for i in $(seq 12); do echo "notify $i - -"; done | VMB_NOTIFY_MAX=5 relay generic; [ "$(grep -c "^notify-send\$" $T/ncalls)" = 5 ]'
 
 # Options and the guest service.
-for m in off generic text; do check "--notify $m is accepted" bash -c 'source ./vm-browser.sh; parse_args --notify "$1" firefox; [ "$NOTIFY" = "$1" ]' _ $m; done
+for m in off generic text; do check "--notify $m is accepted" bash -c 'source ./vm-browser.sh; parse_args --notify "$1" firefox; [ "$NOTIFY" = "$1" ]' _ "$m"; done
 fails "--notify with another mode is refused" bash -c 'source ./vm-browser.sh; parse_args --notify full firefox'
 fails "--notify without a value is refused" bash -c 'source ./vm-browser.sh; parse_args firefox --notify'
 check "--notify alone is enough for an existing VM" bash -c 'source ./vm-browser.sh; parse_args --notify text'
