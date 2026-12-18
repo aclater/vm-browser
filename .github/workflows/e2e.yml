@@ -72,7 +72,7 @@ jobs:
           # every virsh call stalls once a VM has shut down.
           docker run --rm --init --privileged \
             -e E2E_ARGS -e E2E_RESTORE_MAY_RESTART -v "$GITHUB_WORKSPACE:/src:ro" "$IMAGE" bash -euo pipefail -c '
-              dnf -y -q --setopt=install_weak_deps=False install libvirt-client libvirt-daemon-kvm qemu-kvm qemu-img rpm-build sway python3 \
+              dnf -y -q --setopt=install_weak_deps=False install libvirt-client libvirt-daemon-kvm qemu-kvm qemu-img virt-install rpm-build sway python3 \
                 passt nftables waypipe xorriso openssh-clients curl gnupg2 iproute procps-ng util-linux shadow-utils rpm \
                 qemu-audio-pipewire pipewire pipewire-utils wireplumber dbus-daemon >/dev/null
               useradd -m ci

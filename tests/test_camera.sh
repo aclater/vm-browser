@@ -49,8 +49,6 @@ check "an unplugged camera is accepted with a note and the rule" \
 check "bus and device numbers that are not numbers are left out" \
   bash -c 'source ./vm-browser.sh; cam_env; cam_plug 3-2 046d 085c 3 12 600; echo "../../etc" > "$VMB_SYS_USB/3-2/busnum"; [ -z "$(camera_nodes 046d:085c)" ]'
 # What libvirt prints for a VM with a USB device of the host, next to a device that is not one.
-check "switching removes the VM's USB device of the desktop, and nothing else" \
-  bash -c 'source ./vm-browser.sh; q=$(printf "\\047"); in=$(printf "%s\n" "  <devices>" "    <hostdev mode=@subsystem@ type=@usb@ managed=@no@>" "      <source startupPolicy=@optional@>" "        <vendor id=@0x046d@/>" "        <product id=@0x085c@/>" "      </source>" "      <address type=@usb@ bus=@0@ port=@1@/>" "    </hostdev>" "    <hostdev mode=@subsystem@ type=@pci@ managed=@yes@>" "    </hostdev>" "    <memballoon model=@virtio@/>" "  </devices>"); out=$(strip_camera_xml <<< "${in//@/$q}"); want=$(printf "%s\n" "  <devices>" "    <hostdev mode=@subsystem@ type=@pci@ managed=@yes@>" "    </hostdev>" "    <memballoon model=@virtio@/>" "  </devices>"); [ "$out" = "${want//@/$q}" ]'
 check "the guest gets the camera driver and the video group for the browser account" \
   bash -c 'source ./vm-browser.sh; cam_env 046d:085c; out=$(vmsh() { cat; }; setup_camera); grep -q "usermod -aG video browser" <<< "$out" && grep -q "modinfo uvcvideo" <<< "$out" && grep -q "kernel-modules-\$(uname -r)" <<< "$out"'
 check "a VM without a camera gets none of that" \

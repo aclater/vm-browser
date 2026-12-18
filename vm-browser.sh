@@ -115,6 +115,25 @@ split_ports() {
 log() { printf '\n== %s\n' "$*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+# The stored definition of an existing VM, read with virsh and changed with virt-xml (from
+# virt-install). Neither goes through text: no sed or awk on the XML.
+# vm_xpath XPATH: the nodes of the stored definition that match; nothing if there are none.
+vm_xpath() { virsh dumpxml --inactive "$NAME" --xpath "$1"; }
+# edit_vm VIRT-XML-OPTION...: changes the stored definition. The VM must be shut off.
+edit_vm() {
+  local err; err=$(virt-xml "$NAME" "$@" 2>&1 >/dev/null) || { echo "$err" >&2; return 1; }
+}
+need_virt_xml() { command -v virt-xml >/dev/null || die "changing an existing VM needs virt-xml. Install: sudo dnf install virt-install"; }
+# vm_definition_ok: the stored definition is a KVM domain with devices, as this script makes.
+vm_definition_ok() {
+  [[ $(vm_xpath '/domain/@type') == *'type="kvm"'* && -n $(vm_xpath '/domain/devices') ]] || die "unexpected definition of VM $NAME"
+}
+# vm_nic_mac: the MAC address of the VM's network card.
+vm_nic_mac() {
+  local a; a=$(vm_xpath '/domain/devices/interface/mac/@address' | head -1)
+  [[ $a =~ address=\"([0-9a-f:]+)\" ]] && echo "${BASH_REMATCH[1]}" || true
+}
+
 # State folder, keys and host tools. Separate from parse_args so the tests can source this file.
 setup() {
   export LIBVIRT_DEFAULT_URI=qemu:///session
@@ -271,6 +290,12 @@ nic_xml() {
   echo "      <portForward proto='tcp' address='127.0.0.1'><range start='$PORT' to='22'/></portForward>"
   echo "      <model type='virtio'/>"
   echo "    </interface>"
+}
+
+# nic_spec MAC: the same card as virt-xml's --network option; MAC may be empty.
+nic_spec() {
+  printf 'type=user,backend.type=passt,model=virtio,portForward.proto=tcp,portForward.address=127.0.0.1,portForward.range.start=%s,portForward.range.to=22%s' \
+    "$PORT" "${1:+,mac=$1}"
 }
 
 install_from_cloud_image() {
@@ -857,15 +882,16 @@ net_socket() {
 }
 # The network card of an isolated VM: passed to qemu directly, because libvirt can only start
 # passt itself. It sits on the root bus; libvirt puts its own devices behind root ports.
+isolated_nic_args() {
+  local sock; sock=$(net_socket) || exit 1
+  printf '%s\n' -netdev "stream,id=vmbnet0,server=off,addr.type=unix,addr.path=$sock" \
+    -device "virtio-net-pci,netdev=vmbnet0,id=vmbnic0,mac=$(conf_get MAC),bus=pcie.0,addr=0x10"
+}
 isolated_nic_xml() {
-  cat <<EOF
-  <qemu:commandline>
-    <qemu:arg value='-netdev'/>
-    <qemu:arg value='stream,id=vmbnet0,server=off,addr.type=unix,addr.path=$(net_socket)'/>
-    <qemu:arg value='-device'/>
-    <qemu:arg value='virtio-net-pci,netdev=vmbnet0,id=vmbnic0,mac=$(conf_get MAC),bus=pcie.0,addr=0x10'/>
-  </qemu:commandline>
-EOF
+  local a args; mapfile -t args < <(isolated_nic_args) || exit 1
+  echo "  <qemu:commandline>"
+  for a in "${args[@]}"; do echo "    <qemu:arg value='$a'/>"; done
+  echo "  </qemu:commandline>"
 }
 # write_isolation MAC: writes isolate.conf (with ALLOW_TCP and ALLOW_UDP as they are set) and
 # the helper. Both are replaced by renaming, so a running helper keeps reading its old file.
@@ -972,22 +998,22 @@ NETHELPER
   chmod 755 "$DIR/isolate-net.new"
   mv -f "$DIR/isolate-net.new" "$DIR/isolate-net"; mv -f "$DIR/isolate.conf.new" "$DIR/isolate.conf"
 }
-# redefine_net ISOLATED MAC: gives the existing VM the other kind of network card.
+# redefine_net ISOLATED MAC: gives the existing VM the other kind of network card. The old card
+# goes first, so a step that fails leaves the VM with no network, not with the wrong one.
 redefine_net() {
-  local xml
+  local isolated=$1 mac=$2
   virsh managedsave-remove "$NAME" >/dev/null 2>&1 || true
-  xml=$(virsh dumpxml --inactive "$NAME") || die "could not read the definition of VM $NAME"
-  xml=$(sed -e "/<interface type='user'>/,/<\/interface>/d" -e '/<qemu:commandline>/,/<\/qemu:commandline>/d' <<< "$xml")
-  [[ $xml == "<domain type='kvm'"* && $xml == *"  </devices>"* && $xml == *"</domain>" ]] || die "unexpected definition of VM $NAME"
-  ! grep -q '<interface' <<< "$xml" || die "VM $NAME has a network card vm-browser didn't make; not changing it"
-  if [ "$1" = 1 ]; then
-    xml="<domain type='kvm' xmlns:qemu='$QEMU_NS'>"$'\n'"${xml#*$'\n'}"
-    xml="${xml%'</domain>'}$(isolated_nic_xml)"$'\n</domain>'
+  vm_definition_ok
+  [ -z "$(vm_xpath "/domain/devices/interface[@type!='user']")" ] || die "VM $NAME has a network card vm-browser didn't make; not changing it"
+  if [ "$isolated" = 1 ]; then
+    [ -z "$(vm_xpath '/domain/devices/interface')" ] || edit_vm --remove-device --network all
+    # --edit adds to the qemu arguments that are there (new ports on an isolated VM): clear them first.
+    [ -z "$(vm_xpath "/domain/*[local-name()='commandline']")" ] || edit_vm --edit --qemu-commandline clearxml=yes
+    edit_vm --edit --qemu-commandline "$(isolated_nic_args | tr '\n' ' ')" || die "could not change the network card of VM $NAME"
   else
-    xml=${xml/'  </devices>'/"$(nic_xml "$2")"$'\n  </devices>'}
+    [ -z "$(vm_xpath "/domain/*[local-name()='commandline']")" ] || edit_vm --edit --qemu-commandline clearxml=yes
+    edit_vm --add-device --network "$(nic_spec "$mac")" || die "could not change the network card of VM $NAME"
   fi
-  printf '%s\n' "$xml" > "$DIR/domain.xml"
-  virsh define "$DIR/domain.xml" >/dev/null || die "could not change the network card of VM $NAME"
 }
 # switch_isolation: applies --isolate, --no-isolate and --allow-port to an existing VM. The VM
 # is shut down for it, so no browser may be open.
@@ -1006,6 +1032,7 @@ switch_isolation() {
   fi
   run_dir
   if open_sessions; then die "VM $NAME has a browser open. Close its browsers and run this again"; fi
+  need_virt_xml
   if [ $cur != "$want" ]; then
     log "$([ "$want" = 1 ] && echo "Isolating VM $NAME on this desktop" || echo "Giving VM $NAME the default network again")"
     # The network card moves to another slot and gets another name in the guest: its network
@@ -1028,7 +1055,7 @@ EOF
   net_down
   PORT=$(cat "$DIR/port")
   mac=$(conf_get MAC)
-  [ -n "$mac" ] || mac=$(virsh dumpxml --inactive "$NAME" | sed -n "s/.*<mac address='\([0-9a-f:]*\)'.*/\1/p" | head -1)
+  [ -n "$mac" ] || mac=$(vm_nic_mac)
   if [ "$want" = 1 ]; then write_isolation "$mac"; else rm -f "$DIR/isolate.conf" "$DIR/isolate-net"; fi
   redefine_net "$want" "$mac"
 }
@@ -1061,15 +1088,10 @@ audio_xml() {
   echo "    <sound model='ich9'><codec type='$codec'/><audio id='1'/></sound>"
   echo "    <audio id='1' type='pipewire' runtimeDir='$rd'><input streamName='vm-browser $NAME'/><output streamName='vm-browser $NAME'/></audio>"
 }
-# strip_audio_xml < definition: the definition without sound cards and audio backends, as
-# libvirt prints them (one element per line, or an opening and a closing line).
-strip_audio_xml() {
-  sed -e '/^ *<sound .*\/>$/d' -e '/^ *<sound .*[^/]>$/,/^ *<\/sound>$/d' \
-      -e '/^ *<audio .*\/>$/d' -e '/^ *<audio .*[^/]>$/,/^ *<\/audio>$/d'
-}
-# stopped_definition WHAT: shuts the VM down and prints its stored definition, for a change to it.
+# stopped_definition WHAT: shuts the VM down for a change to its stored definition, and checks
+# that it is one this script made.
 stopped_definition() {
-  local xml t=0
+  local t=0
   if [ "$(virsh domstate "$NAME")" != "shut off" ]; then
     virsh shutdown "$NAME" >/dev/null
     until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
@@ -1078,26 +1100,34 @@ stopped_definition() {
   fi
   net_down
   virsh managedsave-remove "$NAME" >/dev/null 2>&1 || true
-  xml=$(virsh dumpxml --inactive "$NAME") || die "could not read the definition of VM $NAME"
-  [[ $xml == "<domain type='kvm'"* && $xml == *"  </devices>"* && $xml == *"</domain>" ]] || die "unexpected definition of VM $NAME"
-  printf '%s\n' "$xml"
+  vm_definition_ok
 }
 # switch_audio: applies --audio to an existing VM. The VM is shut down for it, so no browser
-# may be open.
+# may be open. The same card and backend as audio_xml, added with virt-xml.
 switch_audio() {
-  local cur want xml
+  local cur want codec=output rd
   cur=$(audio_mode); want=${AUDIO:-$cur}
   [ "$cur" != "$want" ] || return 0
   [ "$want" = off ] || audio_runtime_dir >/dev/null
   run_dir
   if open_sessions; then die "VM $NAME has a browser open. Close its browsers and run this again"; fi
   log "Sound for VM $NAME: $want"
-  xml=$(stopped_definition "sound setting") || exit 1
-  [ "$cur" != off ] || ! grep -q '<sound' <<< "$xml" || die "VM $NAME has a sound card vm-browser didn't make; not changing it"
-  xml=$(strip_audio_xml <<< "$xml")
-  if [ "$want" != off ]; then xml=${xml/'  </devices>'/"$(audio_xml "$want")"$'\n  </devices>'}; fi
-  printf '%s\n' "$xml" > "$DIR/domain.xml"
-  virsh define "$DIR/domain.xml" >/dev/null || die "could not change the sound card of VM $NAME"
+  need_virt_xml
+  stopped_definition "sound setting"
+  [ "$cur" != off ] || [ -z "$(vm_xpath '/domain/devices/sound')" ] || die "VM $NAME has a sound card vm-browser didn't make; not changing it"
+  # libvirt keeps an audio backend of type none for a VM without sound, and puts it back when it is
+  # removed, so only a real backend is removed, and the one that is there is edited, not added to.
+  if [ -n "$(vm_xpath '/domain/devices/sound')" ]; then edit_vm --remove-device --sound all || die "could not change the sound card of VM $NAME"; fi
+  if [ "$want" = off ]; then
+    if [ -n "$(vm_xpath "/domain/devices/audio[@type!='none']")" ]; then edit_vm --remove-device --audio all || die "could not change the sound card of VM $NAME"; fi
+  else
+    [ "$want" != duplex ] || codec=duplex
+    rd=$(audio_runtime_dir) || exit 1
+    local backend="id=1,type=pipewire,xpath1.set=./@runtimeDir,xpath1.value=$rd,xpath2.set=./input/@streamName,xpath2.value=vm-browser $NAME,xpath3.set=./output/@streamName,xpath3.value=vm-browser $NAME"
+    if [ -n "$(vm_xpath '/domain/devices/audio')" ]; then edit_vm --edit --audio "clearxml=yes,$backend" || die "could not change the sound card of VM $NAME"
+    else edit_vm --add-device --audio "$backend" || die "could not change the sound card of VM $NAME"; fi
+    edit_vm --add-device --sound "model=ich9,codec.type=$codec,audio.id=1" || die "could not change the sound card of VM $NAME"
+  fi
   if [ "$want" = off ]; then rm -f "$DIR/audio"; else echo "$want" > "$DIR/audio"; fi
 }
 # setup_audio: what the guest needs to use the card. The sound drivers are in kernel-modules,
@@ -1224,9 +1254,11 @@ camera_xml() {
   is_usb_id "$1" || return 0
   echo "    <hostdev mode='subsystem' type='usb' managed='no'><source startupPolicy='optional'><vendor id='0x${1%:*}'/><product id='0x${1#*:}'/></source></hostdev>"
 }
-# strip_camera_xml < definition: the definition without USB devices of the host, as libvirt
-# prints them (an opening line, the source, an address, a closing line).
-strip_camera_xml() { sed -e "/^ *<hostdev .*type='usb'.*[^/]>\$/,/^ *<\/hostdev>\$/d"; }
+# camera_spec ID: the same device as virt-xml's --hostdev option. Its shorthand wants the camera
+# plugged in; the options below do not, so a VM keeps a camera that is unplugged.
+camera_spec() {
+  printf 'type=usb,source.startupPolicy=optional,xpath1.set=./@mode,xpath1.value=subsystem,xpath2.set=./@managed,xpath2.value=no,xpath3.set=./source/vendor/@id,xpath3.value=0x%s,xpath4.set=./source/product/@id,xpath4.value=0x%s' "${1%:*}" "${1#*:}"
+}
 camera_rule() { # ID
   echo "  echo 'SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"${1%:*}\", ATTR{idProduct}==\"${1#*:}\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/70-vm-browser-camera-${1/:/-}.rules"
   echo "  sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb --action=change"
@@ -1304,19 +1336,19 @@ check_camera() {
 # switch_camera: applies --camera to an existing VM. The VM is shut down for it, so no browser
 # may be open.
 switch_camera() {
-  local cur want xml
+  local cur want
   cur=$(camera_id); want=${CAMERA:-$cur}
   [ "$want" = off ] || check_camera "$want"
   [ "$cur" != "$want" ] || return 0
   run_dir
   if open_sessions; then die "VM $NAME has a browser open. Close its browsers and run this again"; fi
   log "Camera for VM $NAME: $want"
-  xml=$(stopped_definition "camera setting") || exit 1
-  [ "$cur" != off ] || ! grep -q '<hostdev' <<< "$xml" || die "VM $NAME has a host device vm-browser didn't give it; not changing it"
-  xml=$(strip_camera_xml <<< "$xml")
-  if [ "$want" != off ]; then xml=${xml/'  </devices>'/"$(camera_xml "$want")"$'\n  </devices>'}; fi
-  printf '%s\n' "$xml" > "$DIR/domain.xml"
-  virsh define "$DIR/domain.xml" >/dev/null || die "could not change the camera of VM $NAME"
+  need_virt_xml
+  stopped_definition "camera setting"
+  [ "$cur" != off ] || [ -z "$(vm_xpath '/domain/devices/hostdev')" ] || die "VM $NAME has a host device vm-browser didn't give it; not changing it"
+  [ -z "$(vm_xpath "/domain/devices/hostdev[@type!='usb']")" ] || die "VM $NAME has a host device vm-browser didn't give it; not changing it"
+  if [ -n "$(vm_xpath '/domain/devices/hostdev')" ]; then edit_vm --remove-device --hostdev all || die "could not change the camera of VM $NAME"; fi
+  if [ "$want" != off ]; then edit_vm --add-device --hostdev "$(camera_spec "$want")" || die "could not change the camera of VM $NAME"; fi
   if [ "$want" = off ]; then rm -f "$DIR/camera"; else echo "$want" > "$DIR/camera"; fi
 }
 # setup_camera: what the guest needs to use the camera. The camera driver is in kernel-modules,
