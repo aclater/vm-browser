@@ -2,6 +2,15 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Fedora 45 as the default guest, tested 2026-12-18
+
+| Scenario | How | Result |
+|---|---|---|
+| A new Fedora 45 guest (Cloud image downloaded, its checksum signed by the pinned Fedora 45 key), then every check of `tests/e2e.sh` that needs no sound or Sway: Firefox 162.0, the network guard in all three modes, `--isolate` and back, a restore from a saved memory state with the clock right afterwards, `--camera` with an unplugged camera, `--update`, disposable mode | `tests/e2e.sh` on a Fedora 45 desktop (libvirt 12.6 user session, passt, no root) | pass (25 checks) |
+| The same guest, with the default release and with `--version 44` | `tests/e2e.sh` on GitHub's runner, from Fedora 45 and Fedora 44 containers | the Fedora 44 guest passes everything; the Fedora 45 guest passes everything except the restore: under the runner's nested KVM it restarts right after the restore, so `E2E_RESTORE_MAY_RESTART` skips only that check there |
+
+Not tested: a Fedora 45 guest restored from a saved state on a nested KVM host, and RHEL guests.
+
 ## Notifications, site launchers and the end of a run (#30, #31, #45, #48), tested 2026-12-17
 
 `tests/e2e.sh` on GitHub's runner, with a Fedora 44 guest from the cloud image, Firefox 162.0 and the distribution's Chromium, shown on a headless Sway. `notify-send` and `gdbus` on the desktop side are stand-ins that record how they are called.
