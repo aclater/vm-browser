@@ -1007,6 +1007,8 @@ redefine_net() {
   [ -z "$(vm_xpath "/domain/devices/interface[@type!='user']")" ] || die "VM $NAME has a network card vm-browser didn't make; not changing it"
   if [ "$isolated" = 1 ]; then
     [ -z "$(vm_xpath '/domain/devices/interface')" ] || edit_vm --remove-device --network all
+    # --edit adds to the qemu arguments that are there (new ports on an isolated VM): clear them first.
+    [ -z "$(vm_xpath "/domain/*[local-name()='commandline']")" ] || edit_vm --edit --qemu-commandline clearxml=yes
     edit_vm --edit --qemu-commandline "$(isolated_nic_args | tr '\n' ' ')" || die "could not change the network card of VM $NAME"
   else
     [ -z "$(vm_xpath "/domain/*[local-name()='commandline']")" ] || edit_vm --edit --qemu-commandline clearxml=yes

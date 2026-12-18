@@ -105,6 +105,8 @@ fails "--camera refuses a PCI device whatever the camera setting was" \
 
 check "isolating a VM: the passt card goes, the qemu arguments a new isolated VM has come" \
   bash -c 'source ./vm-browser.sh; vx_env plain; mac=$(vm_nic_mac); echo 2231 > "$DIR/port"; ALLOW_TCP="" ALLOW_UDP=""; write_isolation 52:54:00:12:34:56; redefine_net 1 "$mac"; ! grep -q "<interface" "$T/vx/state.xml" && grep -q "xmlns:qemu" "$T/vx/state.xml" && vx_same isolated'
+check "an isolated VM that gets other ports keeps exactly one set of qemu arguments" \
+  bash -c 'source ./vm-browser.sh; vx_env isolated; redefine_net 1 52:54:00:12:34:56; redefine_net 1 52:54:00:12:34:56; [ "$(grep -c "qemu:arg" "$T/vx/state.xml")" = 4 ] && [ "$(grep -c "<qemu:commandline" "$T/vx/state.xml")" = 1 ] && vx_same isolated'
 check "giving an isolated VM the default network back: the qemu arguments go, the passt card comes with the port forward and the old MAC" \
   bash -c 'source ./vm-browser.sh; vx_env isolated; redefine_net 0 52:54:00:12:34:56; ! grep -q "qemu:arg" "$T/vx/state.xml" && grep -q "52:54:00:12:34:56" "$T/vx/state.xml" && grep -q "start=\"2231\" to=\"22\"" "$T/vx/state.xml" && grep -q "backend type=\"passt\"" "$T/vx/state.xml"'
 check "a new VM's card and the switched VM's card are the same, apart from the MAC libvirt picks" \
