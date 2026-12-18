@@ -29,7 +29,7 @@ that change the script or the tests.
   output. It is validated before it reaches a file or a command on the desktop, and a change
   that handles it adds a unit check that feeds it a hostile value.
 - Option values are validated before they go into paths, domain XML, cloud-init or kickstart.
-- Code and docs change together: options and user-facing behaviour in README.md; TESTING.md
+- Code and docs change together: options in README.md, user-facing behaviour in README.md or docs/guide.md; TESTING.md
   records only what was actually run, where, and the result.
 - One change per pull request, against `main`, from a branch that is up to date with it.
   `Closes #N` only when the issue is fully fixed.

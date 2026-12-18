@@ -8,72 +8,42 @@ usage() { cat <<'EOF'
 Usage: vm-browser.sh [options] [BROWSER...]
 
 Browsers: chrome  chromium  brave  firefox  prisma
-  (run again with more browsers to add them to an existing VM. Such a run never reinstalls
-   the VM, it only adds what is missing. Browsers in one VM share one account and can read
-   each other's data: use --name for one VM per trust level)
+  Run again with more browsers to add them to an existing VM. Browsers in one VM can read
+  each other's data: use one --name per trust level.
 
-Options:
-  --os fedora|rhel     Distribution (default: fedora)
-  --version N          Release, e.g. 44 or 10 (default: fedora 44, rhel 10)
-  --image PATH         Cloud/KVM .qcow2 image or installer .iso.
-                       Fedora: downloaded and verified if omitted. RHEL: required.
-  --rhsm FILE          RHEL registration file with lines org=ORG_ID and key=ACTIVATION_KEY
-  --rpm FILE           Install a browser from a local RPM (repeatable)
+The VM:
   --name NAME          VM name (default: <os><version>-browsers)
+  --os fedora|rhel     Guest distribution (default: fedora)
+  --version N          Release (default: fedora 44, rhel 10)
+  --image PATH         .qcow2 cloud image or installer .iso (Fedora: downloaded if omitted)
+  --rhsm FILE          RHEL registration file: lines org=ORG_ID and key=ACTIVATION_KEY
+  --rpm FILE           Install a browser from a local RPM (repeatable)
+  --memory GiB         RAM, also for an existing VM (default 8)
+  --cpus N             CPUs (default 4)
+  --disk SIZE          Disk, thin-provisioned (default 12G)
   --port N             Local SSH port (default: first free from 2230)
-  --memory GiB         RAM (default 8; a video call with several tabs needs it)
-                       --cpus N (default 4)   --disk SIZE (default 12G)
-                       On an existing VM, --memory changes its size: the VM is shut down
-                       and starts with the new size (no browser may be open)
-  --lan                Let the VM reach your local network (default: blocked). Your
-                       desktop's loopback and its own addresses (taken at setup)
-                       stay blocked either way. A later run without --lan blocks
-                       the LAN again
-  --isolate            Enforce the network limits on this desktop, outside the VM, where
-                       the guest can't change them: the VM reaches the internet and
-                       nothing else (not your desktop, not the local network, no
-                       private or link-local address, no IPv6). Kept for later runs.
-                       The VM must have no browser open
-  --allow-port LIST    With --isolate: ports the VM may also reach on local-network
-                       addresses, e.g. 22 or 22,8443/tcp,5353/udp (TCP unless /udp).
-                       Your desktop stays blocked. Repeatable; a later run with
-                       --allow-port replaces the list
-  --no-isolate         Go back to the default network (the guard inside the VM)
-  --disposable         From now on, start every session from the installed system and
-                       discard the session's changes when the VM stops: downloads,
-                       browser profiles and sign-ins are not kept. The VM must be
-                       shut off
-  --persistent         Keep the VM's disk between sessions again (the default)
-  --audio MODE         Sound for the VM's browsers, through this desktop's PipeWire:
-                       off (the default), out (playback only: the VM has no way to
-                       record) or duplex (playback and this desktop's microphone).
-                       Kept for later runs. The VM must have no browser open
-  --camera auto|ID     Hand one USB camera of this desktop to the VM while the VM runs.
-                       auto finds the camera itself (with several, the first by USB
-                       port, and it says which); or give the USB ID as lsusb prints it,
-                       e.g. 046d:085c; off (the default) takes it away. The desktop
-                       can't use the camera meanwhile, and a microphone built into
-                       the camera goes with it. Needs a udev rule on this desktop,
-                       which the script prints. Kept for later runs. The VM must have
-                       no browser open
-  --notify MODE        Show the browsers' notifications on this desktop: off (the default),
-                       generic (a fixed line, no text from the VM) or text (the
-                       notification's own title and body, cleaned). Kept for later runs
-  --site NAME=URL      Give one web site its own entry in your app menu, with its own window,
-                       icon and notifications, e.g. --site "Chat=https://chat.example.com/".
-                       Needs a Chromium-based browser in the VM (the one named in this run,
-                       otherwise the first one installed). Repeatable; kept for later runs
-  --remove-site NAME   Remove that entry again. Repeatable
-  --update             Install the guest's updates now (for a disposable VM: into its
-                       installed system). Needs no browser
-  --diagnose           Print the memory state of the running VM (free, swap, the kernel's
-                       memory-pressure counters, memory messages from the journal), for a
-                       VM that froze or whose windows closed. Changes nothing
-  -h, --help
+
+Settings, kept until you change them (the VM must have no browser open):
+  --network MODE       guarded (default): the VM reaches the internet; your desktop and LAN
+                       are blocked by a firewall inside the VM
+                       lan: like guarded, but the LAN is allowed
+                       isolated: internet only, enforced on this desktop, outside the VM
+  --allow-port LIST    With --network isolated: LAN ports to allow, e.g. 22,5353/udp
+  --disposable on|off  Discard each session's changes when the VM stops (default off)
+  --audio MODE         off (default), out (playback) or duplex (playback and microphone)
+  --camera MODE        off (default), auto, or a USB ID such as 046d:085c
+  --notify MODE        off (default), generic (a fixed line) or text (title and body)
+  --site NAME=URL      Give a web site its own app menu entry and window (repeatable)
+  --remove-site NAME   Remove that entry (repeatable)
+
+Actions:
+  --update             Install the guest's updates now
+  --diagnose           Print the running VM's memory state; changes nothing
+  -h, --help           This text. Details: README.md and docs/guide.md
 EOF
 }
 
-OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=8 MEM_SET="" CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 DIAGNOSE=0 ISOLATE="" ALLOW_PORTS="" ALLOW_SET="" AUDIO=""
+OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=8 MEM_SET="" CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 DIAGNOSE=0 ISOLATE="" LAN_SET="" ALLOW_PORTS="" ALLOW_SET="" AUDIO=""
 BROWSERS=() RPMS=() AUDIO_SET="" CAMERA="" CAMERA_SET="" NOTIFY="" SITES=() DROP_SITES=()
 parse_args() {
 while [ $# -gt 0 ]; do
@@ -81,23 +51,29 @@ while [ $# -gt 0 ]; do
     --os) OS=$2; shift 2;; --version) VER=$2; shift 2;; --image) IMAGE=$(realpath "$2"); shift 2;;
     --rhsm) RHSM=$(realpath "$2"); shift 2;; --rpm) RPMS+=("$(realpath "$2")"); shift 2;;
     --name) NAME=$2; shift 2;; --port) PORT=$2; shift 2;; --memory) MEM=$2; MEM_SET=1; shift 2;;
-    --cpus) CPUS=$2; shift 2;; --disk) DISK=$2; shift 2;; --lan) LAN=1; shift;; -h|--help) usage; exit 0;;
-    --isolate) ISOLATE=1; shift;; --no-isolate) ISOLATE=0; shift;;
+    --cpus) CPUS=$2; shift 2;; --disk) DISK=$2; shift 2;; -h|--help) usage; exit 0;;
+    --network) case ${2:-} in
+        guarded) ISOLATE=0 LAN=0;; lan) ISOLATE=0 LAN=1;; isolated) ISOLATE=1 LAN=0;;
+        *) die "--network: guarded, lan or isolated";;
+      esac; LAN_SET=1; shift 2;;
+    # Older spellings, still accepted: --lan, --isolate, --no-isolate, --persistent, bare --disposable.
+    --lan) LAN=1 LAN_SET=1; shift;; --isolate) ISOLATE=1; shift;; --no-isolate) ISOLATE=0; shift;;
     --allow-port) ALLOW_PORTS+="${ALLOW_PORTS:+,}${2:-}"; ALLOW_SET=1; shift 2;;
     --audio) AUDIO=${2:-}; AUDIO_SET=1; shift 2;;
     --camera) CAMERA=${2:-}; CAMERA_SET=1; shift 2;;
     --site) [ $# -ge 2 ] || die "--site: NAME=URL"; SITES+=("$2"); shift 2;;
     --remove-site) [ $# -ge 2 ] || die "--remove-site: the NAME of a site"; DROP_SITES+=("$2"); shift 2;;
     --notify) [ $# -ge 2 ] && [ -n "$2" ] || die "--notify: off, generic or text"; NOTIFY=$2; shift 2;;
-    --disposable) DISPOSABLE=1; shift;; --persistent) DISPOSABLE=0; shift;; --update) UPDATE=1; shift;; --diagnose) DIAGNOSE=1; shift;;
+    --disposable) case ${2:-} in on) DISPOSABLE=1; shift 2;; off) DISPOSABLE=0; shift 2;; *) DISPOSABLE=1; shift;; esac;;
+    --persistent) DISPOSABLE=0; shift;; --update) UPDATE=1; shift;; --diagnose) DIAGNOSE=1; shift;;
     chrome|chromium|brave|firefox|prisma) BROWSERS+=("$1"); shift;;
     *) echo "Unknown argument: $1"; usage; exit 1;;
   esac
 done
 case "$OS" in fedora) VER=${VER:-44};; rhel) VER=${VER:-10};; *) echo "--os must be fedora or rhel"; exit 1;; esac
 NAME=${NAME:-$OS$VER-browsers}
-[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ "$DIAGNOSE" = 1 ] || [ -n "$MEM_SET" ] || [ -n "$ISOLATE" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] || [ -n "$NOTIFY" ] || [ $((${#SITES[@]} + ${#DROP_SITES[@]})) -gt 0 ] \
-  || { echo "Choose at least one browser or --rpm (or --update, --diagnose, --memory, --disposable, --persistent, --isolate, --no-isolate, --allow-port, --audio, --camera, --notify, --site, --remove-site for an existing VM)."; usage; exit 1; }
+[ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ "$DIAGNOSE" = 1 ] || [ -n "$MEM_SET" ] || [ -n "$ISOLATE" ] || [ -n "$LAN_SET" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] || [ -n "$NOTIFY" ] || [ $((${#SITES[@]} + ${#DROP_SITES[@]})) -gt 0 ] \
+  || { echo "Choose at least one browser or --rpm, or for an existing VM a setting or action (see below)."; usage; exit 1; }
 check_options
 }
 
@@ -109,8 +85,8 @@ check_options() {
   [[ $MEM =~ ^[1-9][0-9]{0,2}$ ]] || die "--memory: whole GiB, such as 4"
   [[ $CPUS =~ ^[1-9][0-9]{0,2}$ ]] || die "--cpus: a number, such as 4"
   [[ $DISK =~ ^[1-9][0-9]{0,4}[MGT]?$ ]] || die "--disk: a size such as 12G"
-  [ -z "$ALLOW_SET" ] || [ "$ISOLATE" != 0 ] || die "--allow-port works only with --isolate"
-  [ "$ISOLATE" != 1 ] || [ "$LAN" = 0 ] || die "--isolate and --lan exclude each other; name single ports with --allow-port"
+  [ -z "$ALLOW_SET" ] || [ "$ISOLATE" != 0 ] || die "--allow-port works only with --network isolated"
+  [ "$ISOLATE" != 1 ] || [ "$LAN" = 0 ] || die "--network isolated and lan exclude each other; name single LAN ports with --allow-port"
   [ -z "$AUDIO_SET" ] || is_audio_mode "$AUDIO" || die "--audio: off, out or duplex"
   [ -z "$CAMERA_SET" ] || [ "$CAMERA" = off ] || [ "$CAMERA" = auto ] || is_usb_id "$CAMERA" || die "--camera: auto, a USB ID as lsusb prints it (for example 046d:085c), or off"
   [ -z "$NOTIFY" ] || [[ $NOTIFY =~ ^(off|generic|text)$ ]] || die "--notify: off, generic or text"
@@ -155,7 +131,7 @@ setup() {
   fi
   if [ "$ISOLATE" = 1 ] || { [ -z "$ISOLATE" ] && is_isolated; }; then
     for c in pasta nft unshare nsenter flock setsid; do
-      command -v "$c" >/dev/null || die "--isolate: missing $c. Install: sudo dnf install passt nftables util-linux"
+      command -v "$c" >/dev/null || die "--network isolated: missing $c. Install: sudo dnf install passt nftables util-linux"
     done
   fi
 }
@@ -1019,8 +995,8 @@ switch_isolation() {
   local cur=0 want mac t=0
   if is_isolated; then cur=1; fi
   want=${ISOLATE:-$cur}
-  [ "$want" = 1 ] || [ -z "$ALLOW_SET" ] || die "--allow-port works only with --isolate"
-  [ "$want" = 0 ] || [ "$LAN" = 0 ] || die "VM $NAME is isolated, so --lan does not apply: name single ports with --allow-port, or pass --no-isolate"
+  [ "$want" = 1 ] || [ -z "$ALLOW_SET" ] || die "--allow-port works only with --network isolated"
+  [ "$want" = 0 ] || [ "$LAN" = 0 ] || die "VM $NAME is isolated, so lan does not apply: name single LAN ports with --allow-port, or pass --network lan alone"
   if [ "$want" = 1 ] && [ $cur = 1 ] && [ -z "$ALLOW_SET" ]; then ALLOW_TCP=$(conf_get ALLOW_TCP); ALLOW_UDP=$(conf_get ALLOW_UDP); fi
   if [ $cur = "$want" ]; then
     [ "$want" = 1 ] || return 0
@@ -2027,6 +2003,13 @@ notify_relay() {
   done
 }
 
+# load_lan: the LAN setting is kept on the desktop like the others, so a run without --network
+# keeps it. An isolated VM never has the LAN open; anything but 0 or 1 in the file means 0.
+load_lan() {
+  if [ "$ISOLATE" = 1 ]; then LAN=0; elif [ -z "$LAN_SET" ]; then LAN=$(cat "$DIR/lan" 2>/dev/null || true); fi
+  [[ $LAN =~ ^[01]$ ]] || LAN=0
+}
+
 # ---------- main ----------
 main() {
   parse_args "$@"
@@ -2035,6 +2018,7 @@ main() {
     virsh dominfo "$NAME" >/dev/null 2>&1 || die "VM $NAME doesn't exist"
     diagnose; return 0
   fi
+  load_lan
   # --notify is kept on the desktop; a run without it keeps the mode of the earlier runs.
   [ -n "$NOTIFY" ] || NOTIFY=$(cat "$DIR/notify.mode" 2>/dev/null || true)
   [[ $NOTIFY =~ ^(off|generic|text)$ ]] || NOTIFY=off
@@ -2066,6 +2050,7 @@ main() {
   ensure_browser_key
   ensure_guest_packages
   setup_netguard
+  printf '%s\n' "$LAN" > "$DIR/lan"
   setup_clock
   setup_zram
   setup_audio
