@@ -299,7 +299,17 @@ if adm 'test -e /dev/ptp_kvm'; then
   virsh managedsave "$NAME" >/dev/null || fail "could not save the VM's memory state"
   sleep 60
   VMB_KEEP_RUNNING=1 launch --version | grep -q 'Mozilla Firefox' || fail "the launcher did not start the browser in the restored VM"
-  [ "$(adm cat /proc/sys/kernel/random/boot_id)" = "$boot" ] || fail "the VM booted instead of being restored: the check means nothing"
+  # The first login after a restore can be refused for a moment; say what the refusal was if it stays.
+  after=""
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    after=$(adm cat /proc/sys/kernel/random/boot_id 2>/dev/null) && break
+    sleep 5
+  done
+  if [ "$after" != "$boot" ]; then
+    echo "boot_id before: $boot, after: ${after:-none}; VM state: $(virsh domstate "$NAME")" >&2
+    adm -v true 2>&1 | tail -15 >&2 || true
+    fail "the VM booted instead of being restored: the check means nothing"
+  fi
   d=$(clock_diff) || fail "could not read the VM's clock"
   [ "$d" -le 10 ] || fail "the restored VM's clock is $d s off after the launcher started the browser"
   adm 'journalctl -q -b -t vm-browser-clock | grep -q "restarting chronyd"' || fail "the clock service did not act on the stale clock"
