@@ -111,31 +111,34 @@ if [ -n "${E2E_LAN_TARGET:-}" ]; then   # host:port of a LAN service the desktop
   pass "the LAN ($E2E_LAN_TARGET) is blocked"
 fi
 
-# #2 with --lan: the LAN opens, but the desktop's own other addresses (here E2E_HOST_ADDR, a
-# bridge or dummy interface's address on the desktop) stay blocked. Control as above. Then a run
-# without --lan blocks the LAN again.
+# #2 with --network lan: the LAN opens, but the desktop's own other addresses (here E2E_HOST_ADDR, a
+# bridge or dummy interface's address on the desktop) stay blocked. Control as above. A later run
+# without --network keeps the LAN open; --network guarded blocks it again.
 if [ -n "${E2E_HOST_ADDR:-}" ]; then
   python3 -m http.server --bind "$E2E_HOST_ADDR" "$LPORT" >/dev/null 2>&1 & http_pid=$!
   sleep 1
-  vmb --name "$NAME" --lan firefox >/dev/null || fail "the run with --lan failed"
-  "${ASSH[@]}" 'sudo nft list table inet vm_browser' | grep -q '10.0.0.0/8' && fail "--lan left the LAN blocked"
-  [ "$(probe "$E2E_HOST_ADDR" "$LPORT")" = closed ] || fail "with --lan the guest reaches the desktop's address $E2E_HOST_ADDR"
+  vmb --name "$NAME" --network lan firefox >/dev/null || fail "the run with --network lan failed"
+  "${ASSH[@]}" 'sudo nft list table inet vm_browser' | grep -q '10.0.0.0/8' && fail "--network lan left the LAN blocked"
+  [ "$(probe "$E2E_HOST_ADDR" "$LPORT")" = closed ] || fail "with --network lan the guest reaches the desktop's address $E2E_HOST_ADDR"
   "${ASSH[@]}" 'sudo nft delete table inet vm_browser'
   reached=$(probe "$E2E_HOST_ADDR" "$LPORT")
   "${ASSH[@]}" 'sudo systemctl restart vm-browser-netguard'
   [ "$reached" = open ] || fail "control failed: without the guard $E2E_HOST_ADDR:$LPORT wasn't reachable either"
   [ "$(probe "$E2E_HOST_ADDR" "$LPORT")" = closed ] || fail "the guard did not come back"
   if [ -n "${E2E_LAN_TARGET:-}" ]; then
-    [ "$(probe "${E2E_LAN_TARGET%:*}" "${E2E_LAN_TARGET#*:}")" = open ] || fail "with --lan the LAN ($E2E_LAN_TARGET) is still blocked"
+    [ "$(probe "${E2E_LAN_TARGET%:*}" "${E2E_LAN_TARGET#*:}")" = open ] || fail "with --network lan the LAN ($E2E_LAN_TARGET) is still blocked"
   fi
   kill "$http_pid" 2>/dev/null || true
-  pass "with --lan the desktop's address $E2E_HOST_ADDR stays blocked (open without the guard)"
-  vmb --name "$NAME" firefox >/dev/null || fail "the run without --lan failed"
-  "${ASSH[@]}" 'sudo nft list table inet vm_browser' | grep -q '10.0.0.0/8' || fail "a run without --lan left the LAN open"
+  pass "with --network lan the desktop's address $E2E_HOST_ADDR stays blocked (open without the guard)"
+  vmb --name "$NAME" firefox >/dev/null || fail "the run without --network failed"
+  "${ASSH[@]}" 'sudo nft list table inet vm_browser' | grep -q '10.0.0.0/8' && fail "a run without --network did not keep the LAN open"
+  pass "a later run without --network keeps the LAN setting"
+  vmb --name "$NAME" --network guarded >/dev/null || fail "the run with --network guarded failed"
+  "${ASSH[@]}" 'sudo nft list table inet vm_browser' | grep -q '10.0.0.0/8' || fail "--network guarded left the LAN open"
   if [ -n "${E2E_LAN_TARGET:-}" ]; then
-    [ "$(probe "${E2E_LAN_TARGET%:*}" "${E2E_LAN_TARGET#*:}")" = closed ] || fail "after a run without --lan the guest reaches the LAN ($E2E_LAN_TARGET)"
+    [ "$(probe "${E2E_LAN_TARGET%:*}" "${E2E_LAN_TARGET#*:}")" = closed ] || fail "after --network guarded the guest reaches the LAN ($E2E_LAN_TARGET)"
   fi
-  pass "a later run without --lan blocks the LAN again"
+  pass "--network guarded blocks the LAN again"
 fi
 
 # #7: the VM's host key is pinned, and the admin and browser accounts have separate keys.
@@ -395,7 +398,7 @@ fi
 # own addresses, nor the LAN, while the internet works. A port named with --allow-port opens on
 # the LAN, not on the desktop. The helper stops with the VM, and --no-isolate undoes it all.
 NETRUN="${XDG_RUNTIME_DIR:-/tmp/vm-browser-$(id -u)}/vm-browser-$NAME"
-vmb --name "$NAME" --isolate >/dev/null || fail "the run with --isolate failed"
+vmb --name "$NAME" --network isolated >/dev/null || fail "the run with --network isolated failed"
 [ -S "$NETRUN/net.sock" ] || fail "--isolate: the helper's socket is missing"
 virsh dumpxml "$NAME" | grep -q '<interface' && fail "--isolate left the VM a libvirt network card"
 HOSTIP=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
@@ -440,7 +443,7 @@ virsh destroy "$NAME" >/dev/null 2>&1 || true
 VMB_KEEP_RUNNING=1 launch --version | grep -q 'Mozilla Firefox' || fail "the launcher could not start the isolated VM again"
 [ -S "$NETRUN/net.sock" ] || fail "the launcher did not start the helper"
 pass "the helper stops with the VM, a VM started without it has no network, and the launcher starts both"
-vmb --name "$NAME" --no-isolate >/dev/null || fail "the run with --no-isolate failed"
+vmb --name "$NAME" --network guarded >/dev/null || fail "the run with --network guarded failed"
 { virsh dumpxml "$NAME" | grep -q "<backend type='passt'/>" && [ ! -e "$D/isolate.conf" ] && [ ! -e "$NETRUN/net.sock" ]; } || fail "--no-isolate left the VM isolated"
 "${SSH[@]}" 'curl -sSf -o /dev/null https://fedoraproject.org/' || fail "after --no-isolate the VM can't reach the internet"
 pass "--no-isolate: the default network is back"
@@ -450,7 +453,7 @@ pass "--no-isolate: the default network is back"
 # write into the base, and refuse while the VM runs.
 stopped() { for _ in $(seq 1 100); do [ "$(virsh domstate "$NAME")" = "shut off" ] && return 0; sleep 3; done; return 1; }
 virsh shutdown "$NAME" >/dev/null; stopped || fail "the VM did not shut down"
-vmb --name "$NAME" --disposable >/dev/null || fail "the run with --disposable failed"
+vmb --name "$NAME" --disposable on >/dev/null || fail "the run with --disposable on failed"
 [ "$(stat -c %a "$D/base.qcow2" 2>/dev/null)" = 400 ] || fail "--disposable left no read-only base.qcow2"
 qemu-img info -U "$D/disk.qcow2" | grep -qx "backing file: $D/base.qcow2" || fail "disk.qcow2 is not an overlay on the base"
 [ "$(virsh domstate "$NAME")" = "shut off" ] || fail "the VM still runs after the maintenance run"
@@ -475,6 +478,6 @@ vmb --name "$NAME" --update >/dev/null || fail "the --update run failed"
 { [ "$(stat -c %Y "$D/base.qcow2")" != "$before" ] && [ "$(stat -c %a "$D/base.qcow2")" = 400 ]; } || fail "--update did not write the base"
 [ "$(virsh domstate "$NAME")" = "shut off" ] || fail "the VM still runs after --update"
 pass "--update installs updates into the base and leaves the VM shut off"
-vmb --name "$NAME" --persistent >/dev/null || fail "the run with --persistent failed"
+vmb --name "$NAME" --disposable off >/dev/null || fail "the run with --disposable off failed"
 { [ ! -e "$D/base.qcow2" ] && ! qemu-img info -U "$D/disk.qcow2" | grep -q '^backing file:'; } || fail "--persistent left an overlay"
 pass "--persistent: the base is the VM's disk again"

@@ -31,3 +31,24 @@ check "warns when Firefox joins a VM with Prisma" bash -c 'mix prisma-access-bro
 check "warns when both are asked for at once" bash -c 'mix "" prisma chrome | grep -q WARNING'
 check "no warning for Prisma alone" bash -c '[ -z "$(mix "" prisma)" ]'
 check "no warning for personal browsers together" bash -c '[ -z "$(mix firefox chrome brave)" ]'
+
+# One network option and on|off for --disposable; the older spellings still work.
+check "--network guarded" bash -c 'source ./vm-browser.sh; parse_args --network guarded; [ "$ISOLATE" = 0 ] && [ "$LAN" = 0 ] && [ "$LAN_SET" = 1 ]'
+check "--network lan" bash -c 'source ./vm-browser.sh; parse_args --network lan; [ "$ISOLATE" = 0 ] && [ "$LAN" = 1 ]'
+check "--network isolated" bash -c 'source ./vm-browser.sh; parse_args --network isolated --allow-port 22; [ "$ISOLATE" = 1 ] && [ "$LAN" = 0 ] && [ "$ALLOW_TCP" = 22 ]'
+for bad in "" open LAN "lan;x" "--name"; do
+  fails "--network refuses '$bad'" bash -c 'source ./vm-browser.sh; parse_args firefox --network "$1"' _ "$bad"
+done
+fails "--network isolated with --lan is refused" bash -c 'source ./vm-browser.sh; parse_args --network isolated --lan'
+fails "--allow-port with --network lan is refused" bash -c 'source ./vm-browser.sh; parse_args --network lan --allow-port 22'
+check "--disposable on / off" bash -c 'source ./vm-browser.sh; parse_args --disposable on; [ "$DISPOSABLE" = 1 ] && parse_args --disposable off && [ "$DISPOSABLE" = 0 ]'
+check "bare --disposable before a browser still means on" bash -c 'source ./vm-browser.sh; parse_args --disposable firefox; [ "$DISPOSABLE" = 1 ] && [ "${BROWSERS[*]}" = firefox ]'
+check "--persistent still means --disposable off" bash -c 'source ./vm-browser.sh; parse_args --persistent; [ "$DISPOSABLE" = 0 ]'
+check "--help is short: under 40 lines" bash -c '[ "$(./vm-browser.sh --help | wc -l)" -lt 40 ]'
+check "--help names no older spelling" bash -c '! ./vm-browser.sh --help | grep -qE -- "--(lan|isolate|no-isolate|persistent)\b"'
+lan() { bash -c 'source ./vm-browser.sh; DIR=$T/lan; mkdir -p "$DIR"; printf "%s\n" "$1" > "$DIR/lan"; shift; parse_args "$@"; load_lan; echo "$LAN"' _ "$@"; }
+export -f lan
+check "a run without --network keeps lan" bash -c '[ "$(lan 1 firefox)" = 1 ]'
+check "--network guarded overrides a kept lan" bash -c '[ "$(lan 1 --network guarded)" = 0 ]'
+check "an isolated run never keeps lan" bash -c '[ "$(lan 1 --isolate)" = 0 ]'
+check "a bad value in the lan file means blocked" bash -c '[ "$(lan "1; rm -rf /" firefox)" = 0 ]'
