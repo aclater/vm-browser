@@ -31,7 +31,7 @@ git clone https://github.com/aclater/vm-browser.git && cd vm-browser
 ./vm-browser.sh --name personal firefox
 ```
 
-The script downloads Fedora 44, checks its signature, builds the VM and installs Firefox, which takes several minutes. Then open **Firefox (personal)** from your app menu.
+The script downloads Fedora 45, checks its signature, builds the VM and installs Firefox, which takes several minutes. Then open **Firefox (personal)** from your app menu.
 
 ## Usage
 
@@ -52,7 +52,7 @@ A run on an existing VM only adds or changes what you name. Settings stay until 
 | Option | Values (default first) | |
 |---|---|---|
 | `--name` | `<os><version>-browsers` | VM name; one per trust level |
-| `--os` / `--version` | `fedora` 44, `rhel` 10 | Guest distribution and release |
+| `--os` / `--version` | `fedora` 45, `rhel` 10 | Guest distribution and release |
 | `--image` | downloaded (Fedora) | A `.qcow2` cloud image or an installer `.iso` |
 | `--rhsm` | | RHEL registration file (`org=…`, `key=…`), see [RHEL guests](docs/guide.md#rhel-guests) |
 | `--rpm` | | A browser from a local RPM (repeatable) |

@@ -6,8 +6,12 @@ fails "an unknown argument is refused" ./vm-browser.sh --bogus
 fails "no browser and no --rpm is refused" ./vm-browser.sh --os fedora
 fails "an unknown --os is refused" ./vm-browser.sh --os debian firefox
 check "sourcing the script runs nothing" bash -c 'out=$(source ./vm-browser.sh 2>&1) && [ -z "$out" ]'
-check "Fedora defaults: version 44, name fedora44-browsers" \
-  bash -c 'source ./vm-browser.sh; parse_args firefox; [ "$VER" = 44 ] && [ "$NAME" = fedora44-browsers ]'
+check "Fedora defaults: version 45, name fedora45-browsers" \
+  bash -c 'source ./vm-browser.sh; parse_args firefox; [ "$VER" = 45 ] && [ "$NAME" = fedora45-browsers ]'
+check "Fedora 44 still works with --version 44" \
+  bash -c 'source ./vm-browser.sh; parse_args --version 44 firefox; [ "$VER" = 44 ] && [ "$NAME" = fedora44-browsers ]'
+check "both Fedora releases have a pinned signing key" \
+  bash -c 'source ./vm-browser.sh; [ -n "${FEDORA_KEYS[44]}" ] && [ -n "${FEDORA_KEYS[45]}" ]'
 check "RHEL defaults: version 10, name rhel10-browsers" \
   bash -c 'source ./vm-browser.sh; parse_args --os rhel firefox; [ "$VER" = 10 ] && [ "$NAME" = rhel10-browsers ]'
 check "browsers are collected in order" \

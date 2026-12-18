@@ -14,7 +14,7 @@ Browsers: chrome  chromium  brave  firefox  prisma
 The VM:
   --name NAME          VM name (default: <os><version>-browsers)
   --os fedora|rhel     Guest distribution (default: fedora)
-  --version N          Release (default: fedora 44, rhel 10)
+  --version N          Release (default: fedora 45, rhel 10)
   --image PATH         .qcow2 cloud image or installer .iso (Fedora: downloaded if omitted)
   --rhsm FILE          RHEL registration file: lines org=ORG_ID and key=ACTIVATION_KEY
   --rpm FILE           Install a browser from a local RPM (repeatable)
@@ -70,7 +70,7 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown argument: $1"; usage; exit 1;;
   esac
 done
-case "$OS" in fedora) VER=${VER:-44};; rhel) VER=${VER:-10};; *) echo "--os must be fedora or rhel"; exit 1;; esac
+case "$OS" in fedora) VER=${VER:-45};; rhel) VER=${VER:-10};; *) echo "--os must be fedora or rhel"; exit 1;; esac
 NAME=${NAME:-$OS$VER-browsers}
 [ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || [ -n "$DISPOSABLE" ] || [ "$UPDATE" = 1 ] || [ "$DIAGNOSE" = 1 ] || [ -n "$MEM_SET" ] || [ -n "$ISOLATE" ] || [ -n "$LAN_SET" ] || [ -n "$ALLOW_SET" ] || [ -n "$AUDIO_SET" ] || [ -n "$CAMERA_SET" ] || [ -n "$NOTIFY" ] || [ $((${#SITES[@]} + ${#DROP_SITES[@]})) -gt 0 ] \
   || { echo "Choose at least one browser or --rpm, or for an existing VM a setting or action (see below)."; usage; exit 1; }
@@ -80,7 +80,7 @@ check_options
 # The options go into file paths, the domain XML, cloud-init and kickstart files: plain values only.
 check_options() {
   [[ $NAME =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,62}$ ]] || die "--name: letters, digits and hyphens, at most 63, starting with a letter or digit"
-  [[ $VER =~ ^[0-9]{1,3}$ ]] || die "--version: a release number such as 44 or 10"
+  [[ $VER =~ ^[0-9]{1,3}$ ]] || die "--version: a release number such as 45 or 10"
   [ -z "$PORT" ] || { [[ $PORT =~ ^[0-9]{4,5}$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ]; } || die "--port: a number from 1024 to 65535"
   [[ $MEM =~ ^[1-9][0-9]{0,2}$ ]] || die "--memory: whole GiB, such as 4"
   [[ $CPUS =~ ^[1-9][0-9]{0,2}$ ]] || die "--cpus: a number, such as 4"
