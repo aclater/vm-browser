@@ -2,6 +2,10 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Sections in the order of a run (readability), tested 2026-12-18
+
+Functions were moved into sections that follow a run (options, messages, host checks, ISO files, VM creation, talking to the VM, network guard, isolation, guest setup, sound, memory, camera, browsers, disposable VMs, launchers, sites, notifications, end of a run, main), and `main` was split into `prepare_vm`, `setup_guest`, `install_browsers`, `write_launchers` and `report_done`. No function body changed: `declare -f` of every function other than `main`, and every variable, is identical to the version before (checked by a script that sources both files), and the sorted lines of the two files differ only by the new headings. The unit checks and ShellCheck pass unchanged, the generated guard rules, helper and VM definitions for the three `--network` modes are byte for byte the same, and `tests/e2e.sh` on GitHub's runner passes with a Fedora 45 and a Fedora 44 guest.
+
 ## A failing run says where, and waits end (hardening), tested 2026-12-18
 
 `tests/test_robust.sh` has 6 checks: a command that fails unhandled in a run is reported with the line, the step (the last heading printed) and the command, and ends the run; a failure that its caller handles, or that happens in a subshell, prints nothing; a VM that shuts down ends the wait at once; one that does not ends the run after `SHUTDOWN_WAIT` and says what stays unchanged. The three copies of that wait are one function. ShellCheck now also runs the optional checks quote-safe-variables and add-default-case (`.shellcheckrc`). The guard rules, the helper and the new-VM definitions were captured for the three `--network` modes before and after and are identical. `tests/e2e.sh` on GitHub's runner covers the shutdown paths through its whole run.
