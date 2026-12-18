@@ -40,6 +40,9 @@ vx_env() {
   cp "$T/vx/newdir/"* "$DIR/" 2>/dev/null || true   # the settings files, as the VM's folder has them
   run_dir() { :; }; open_sessions() { return 1; }; net_down() { :; }; log() { :; }
   virsh() { vx_virsh "$@"; }; virt-xml() { vx_virt_xml "$@"; }
+  # The test driver drops qemu:commandline when it loads a definition (real libvirt keeps it), so
+  # the question "are there qemu arguments" is answered from the definition kept in state.xml.
+  vm_xpath() { if [[ $1 == *commandline* ]]; then ! grep -q "qemu:arg" "$T/vx/state.xml" || echo "<qemu:commandline/>"; else virsh dumpxml --inactive "$NAME" --xpath "$1"; fi; }
 }
 # vx_new KIND [ARG]: the definition domain_xml gives a VM with that setting, in $T/vx/new.xml.
 vx_new() {
@@ -63,6 +66,7 @@ vx_virsh() {
 # virt-xml NAME OPTION...: the real one, printing the new definition instead of storing it.
 vx_virt_xml() {
   local out; vx_node
+  printf '%s\n' "$*" >> "$T/vx/calls"
   out=$("$VX_VIRTXML" --connect "$VX_URI" "$@" --print-xml 2>"$T/vx/err") || { cat "$T/vx/err" >&2; return 1; }
   [ -z "$out" ] || printf '%s\n' "$out" > "$T/vx/state.xml"
 }
@@ -105,8 +109,8 @@ fails "--camera refuses a PCI device whatever the camera setting was" \
 
 check "isolating a VM: the passt card goes, the qemu arguments a new isolated VM has come" \
   bash -c 'source ./vm-browser.sh; vx_env plain; mac=$(vm_nic_mac); echo 2231 > "$DIR/port"; ALLOW_TCP="" ALLOW_UDP=""; write_isolation 52:54:00:12:34:56; redefine_net 1 "$mac"; ! grep -q "<interface" "$T/vx/state.xml" && grep -q "xmlns:qemu" "$T/vx/state.xml" && vx_same isolated'
-check "an isolated VM that gets other ports keeps exactly one set of qemu arguments" \
-  bash -c 'source ./vm-browser.sh; vx_env isolated; redefine_net 1 52:54:00:12:34:56; redefine_net 1 52:54:00:12:34:56; [ "$(grep -c "qemu:arg" "$T/vx/state.xml")" = 4 ] && [ "$(grep -c "<qemu:commandline" "$T/vx/state.xml")" = 1 ] && vx_same isolated'
+check "an isolated VM that gets other ports keeps exactly one set of qemu arguments: libvirt's virt-xml adds to the ones there, so they are cleared first" \
+  bash -c 'source ./vm-browser.sh; vx_env isolated; rm -f "$T/vx/calls"; redefine_net 1 52:54:00:12:34:56; redefine_net 1 52:54:00:12:34:56; [ "$(grep -c "clearxml=yes" "$T/vx/calls")" = 2 ] && [ "$(grep -c "qemu:arg" "$T/vx/state.xml")" = 4 ] && [ "$(grep -c "<qemu:commandline" "$T/vx/state.xml")" = 1 ] && vx_same isolated'
 check "giving an isolated VM the default network back: the qemu arguments go, the passt card comes with the port forward and the old MAC" \
   bash -c 'source ./vm-browser.sh; vx_env isolated; redefine_net 0 52:54:00:12:34:56; ! grep -q "qemu:arg" "$T/vx/state.xml" && grep -q "52:54:00:12:34:56" "$T/vx/state.xml" && grep -q "start=\"2231\" to=\"22\"" "$T/vx/state.xml" && grep -q "backend type=\"passt\"" "$T/vx/state.xml"'
 check "a new VM's card and the switched VM's card are the same, apart from the MAC libvirt picks" \
