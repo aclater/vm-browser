@@ -26,7 +26,7 @@ Browsers in one VM can read each other's data, so use one VM per trust level, fo
 You need a Fedora or RHEL 10 desktop on Wayland, with KVM, 8 GB of free memory and 5 GB of free disk.
 
 ```bash
-sudo dnf install -y git libvirt-client libvirt-daemon-kvm qemu-kvm qemu-img passt waypipe xorriso openssh-clients curl gnupg2 iproute
+sudo dnf install -y git libvirt-client libvirt-daemon-kvm qemu-kvm qemu-img passt waypipe xorriso openssh-clients curl gnupg2 iproute virt-install
 git clone https://github.com/aclater/vm-browser.git && cd vm-browser
 ./vm-browser.sh --name personal firefox
 ```

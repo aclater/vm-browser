@@ -2,6 +2,20 @@
 
 What was tested, where, and the result. Every pull request that changes the script runs ShellCheck, the unit checks in `tests/run.sh` (no VM needed) and the end-to-end test `tests/e2e.sh`, which builds a real Fedora VM on GitHub's runner. The end-to-end test also runs weekly. Running the checks yourself is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Changing a VM's definition with virt-xml (--audio, --camera, --network), tested 2026-12-18
+
+The script used to edit the stored domain XML of an existing VM with sed. It now reads it with `virsh dumpxml --xpath` and changes it with `virt-xml` (package virt-install).
+
+| Scenario | How | Result |
+|---|---|---|
+| `--audio duplex`, `out`, `off`; `--camera 1d6b:fffe` and `off`; isolating a VM and giving it the default network back | `switch_audio`, `switch_camera` and `redefine_net` run against a throwaway, never started VM definition in a libvirt user session on a Fedora 45 desktop (libvirt 12.6, virt-install 5.1), which was removed afterwards | pass: the sound card and the PipeWire backend, the optional USB device, the qemu arguments and the passt card with its port forward and MAC come out as in a new VM; `--audio off` leaves libvirt's empty backend |
+| The same switches, compared with the devices `domain_xml` gives a new VM | 19 checks in `tests/test_vmxml.sh`, which run the real `virt-xml` and `virsh --xpath` against libvirt's test driver | pass |
+| A sound card, a host device or a network card the script did not make is refused; a definition that is not a KVM domain is refused | the same checks | pass |
+
+The generated guard rules (the guest's `vm-browser-netguard` and the desktop's `isolate-net` with its nftables table) were captured before and after the change for `--network guarded`, `lan`, `isolated` and `isolated` with `--allow-port`, and are byte for byte the same, as are the new-VM definitions.
+
+Not tested: a running VM through these switches on a RHEL 10 desktop (virt-install 5.0).
+
 ## Fedora 45 as the default guest, tested 2026-12-18
 
 | Scenario | How | Result |

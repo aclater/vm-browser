@@ -33,8 +33,6 @@ fi
 fails "a runtime folder that would break the definition is refused" \
   bash -c 'source ./vm-browser.sh; audio_env; XDG_RUNTIME_DIR="$T/a'"'"'b"; audio_runtime_dir'
 # What libvirt prints for a VM: with no sound, with a card on one line, and with ours.
-check "switching removes libvirt's empty backend and any earlier card, and nothing else" \
-  bash -c 'source ./vm-browser.sh; out=$(printf "%s\n" "  <devices>" "    <audio id='"'"'1'"'"' type='"'"'none'"'"'/>" "    <sound model='"'"'ich9'"'"'>" "      <codec type='"'"'duplex'"'"'/>" "      <audio id='"'"'1'"'"'/>" "      <address type='"'"'pci'"'"' slot='"'"'0x1b'"'"'/>" "    </sound>" "    <sound model='"'"'ac97'"'"'/>" "    <audio id='"'"'1'"'"' type='"'"'pipewire'"'"' runtimeDir='"'"'/run/user/1000'"'"'>" "      <input streamName='"'"'vm-browser x'"'"'/>" "      <output streamName='"'"'vm-browser x'"'"'/>" "    </audio>" "    <memballoon model='"'"'virtio'"'"'/>" "  </devices>" | strip_audio_xml); [ "$out" = "$(printf "%s\n" "  <devices>" "    <memballoon model='"'"'virtio'"'"'/>" "  </devices>")" ]'
 check "the guest gets the sound drivers, PipeWire with its PulseAudio interface, and the audio group for the browser account" \
   bash -c 'source ./vm-browser.sh; audio_env out; out=$(vmsh() { cat; }; setup_audio); grep -q "dnf -y -q install pipewire pipewire-pulseaudio wireplumber" <<< "$out" && grep -q "usermod -aG audio browser" <<< "$out" && grep -q "kernel-modules-\$(uname -r)" <<< "$out"'
 check "a VM without sound gets none of that" \
