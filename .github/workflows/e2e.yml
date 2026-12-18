@@ -34,6 +34,9 @@ jobs:
           - release: 45
             args: ""
             image: registry.fedoraproject.org/fedora@sha256:ec61e465dfe1564a25464c78f4ab08deea77f1fb21081bc9ad3b2ec0b43e5db3
+          - release: 45
+            args: ""
+            image: registry.fedoraproject.org/fedora@sha256:b414c09be79dd1f32529b55b096b6bb30435d82ee16fbdbbabf8985eb5f86db0
           # The previous guest and host release, selected with --version.
           - release: 44
             args: "--version 44"
