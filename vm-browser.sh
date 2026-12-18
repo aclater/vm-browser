@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # vm-browser: run web browsers in a small, isolated Fedora or RHEL VM and show them on this desktop (Wayland, via waypipe).
 # Runs as your normal user (libvirt user session). See README.md.
+# Layout, in the order a run uses it (search for "# ----------"):
+#   options and their checks > messages and errors > host checks > ISO files > VM creation >
+#   talking to the VM > network guard > host-enforced isolation > guest setup > sound, memory
+#   and camera (each: the VM's setting, then what the guest needs) > browsers > disposable VMs >
+#   launchers > site launchers > notifications > the end of a run > main.
 set -Eeuo pipefail
 
 usage() { cat <<'EOF'
@@ -43,6 +48,8 @@ Actions:
 EOF
 }
 
+# ---------- options and their checks ----------
+# Defaults first; parse_args fills them from the command line and check_options refuses what is not plain.
 OS=fedora VER="" IMAGE="" RHSM="" NAME="" PORT="" MEM=8 MEM_SET="" CPUS=4 DISK=12G LAN=0 DISPOSABLE="" UPDATE=0 DIAGNOSE=0 ISOLATE="" LAN_SET="" ALLOW_PORTS="" ALLOW_SET="" AUDIO=""
 BROWSERS=() RPMS=() AUDIO_SET="" CAMERA="" CAMERA_SET="" NOTIFY="" SITES=() DROP_SITES=()
 parse_args() {
@@ -112,7 +119,10 @@ split_ports() {
   done
 }
 
-# Constants (seconds unless said otherwise). The VMB_* variables named in the code override some.
+# ---------- messages, errors and the VM's stored definition ----------
+# What every step uses: the headings, the way a run ends, and how an existing VM's definition is read and changed.
+
+# Constants (seconds unless said otherwise); the VMB_* variables named in the code override some.
 SHUTDOWN_WAIT=300      # a VM asked to shut down is given this long before the script gives up
 STEP="starting"        # the last heading printed by log(), named when a command fails
 log() { STEP=$*; printf '\n== %s\n' "$*"; }
@@ -143,6 +153,9 @@ vm_nic_mac() {
   local a; a=$(vm_xpath '/domain/devices/interface/mac/@address' | head -1)
   [[ $a =~ address=\"([0-9a-f:]+)\" ]] && echo "${BASH_REMATCH[1]}" || true
 }
+
+# ---------- host checks and the VM's folder ----------
+# Everything on this desktop that must be there before anything starts.
 
 # State folder, keys and host tools. Separate from parse_args so the tests can source this file.
 setup() {
@@ -432,312 +445,6 @@ wait_vm() {
   die "VM did not come up (virsh console $NAME)"
 }
 reboot_vm() { vm 'sudo systemctl reboot' >/dev/null 2>&1 || true; sleep 20; wait_vm; }
-
-# VMs set up before base_setup installed these packages get them on their next run.
-# systemd-pam: see base_setup. libglvnd-gles: without it the browser's file chooser (GTK 4, no
-# portal in the VM) aborts the whole browser when it opens, because GTK needs libGLESv2.
-GUEST_PKGS="systemd-pam libglvnd-gles"
-ensure_guest_packages() {
-  guest_has "rpm -q $GUEST_PKGS" && return 0
-  slow_step "Installing missing packages in the VM"
-  vmsh <<< "dnf -y -q install $GUEST_PKGS"
-}
-
-base_setup() {
-  log "Preparing the VM (updates, display support, automatic updates)"
-  if [ "$OS" = rhel ]; then
-    [ -n "$RHSM" ] || die "RHEL needs --rhsm FILE for registration and updates"
-    { printf 'o=%q\nk=%q\n' "$(sed -n 's/^org=//p' "$RHSM")" "$(sed -n 's/^key=//p' "$RHSM")"
-      # shellcheck disable=SC2016  # expanded by the guest's shell, from the o= and k= lines above
-      echo 'subscription-manager status >/dev/null 2>&1 || subscription-manager register --org "$o" --activationkey "$k" >/dev/null'
-      # A boot ISO install had the key in its kickstart: Anaconda keeps copies of that and logs.
-      # shellcheck disable=SC2016  # expanded by the guest's shell
-      echo 'grep -rlsF -- "$k" /root /var/log/anaconda /var/log/anaconda.* 2>/dev/null | xargs -r shred -u'; } | vmsh
-  fi
-  local auto_pkg=dnf5-plugin-automatic auto_timer=dnf5-automatic.timer
-  [ "$OS" = rhel ] && auto_pkg=dnf-automatic auto_timer=dnf-automatic.timer
-  vmsh "$auto_pkg" "$auto_timer" "$(cat "$BKEYF.pub")" <<'EOF'
-set -e
-grep -q '^install_weak_deps' /etc/dnf/dnf.conf || echo 'install_weak_deps=False' >> /etc/dnf/dnf.conf
-dnf -y -q upgrade
-# systemd-pam: SSH logins get a runtime directory (XDG_RUNTIME_DIR), which waypipe's server needs
-# when an older waypipe on the desktop (RHEL's 0.8) starts it. Fedora leaves it out of minimal installs.
-# libglvnd-gles: the browser's file chooser needs libGLESv2 (see ensure_guest_packages).
-dnf -y -q install waypipe systemd-pam google-noto-sans-fonts libglvnd-gles mesa-libEGL mesa-dri-drivers glibc-langpack-en "$1"
-printf '[commands]\nupgrade_type = default\ndownload_updates = yes\napply_updates = yes\nreboot = when-needed\n' > /etc/dnf/automatic.conf
-systemctl enable "$2" >/dev/null
-id browser >/dev/null 2>&1 || useradd -c 'Browser (no admin rights)' browser
-install -d -m 700 -o browser -g browser /home/browser/.ssh
-echo "$3" > /home/browser/.ssh/authorized_keys
-chown browser: /home/browser/.ssh/authorized_keys; chmod 600 /home/browser/.ssh/authorized_keys
-restorecon -R /home/browser 2>/dev/null || true
-touch /var/lib/vm-browser-base
-EOF
-  reboot_vm
-}
-
-# VMs made by older versions let the launchers in with the admin key: give the browser account
-# its own key, and rewrite their launchers below as browsers are (re)installed.
-ensure_browser_key() {
-  [ -f "$BKEYF" ] && [ -f "$DIR/browser-key-installed" ] && return 0
-  [ -f "$BKEYF" ] || ssh-keygen -q -t ed25519 -N '' -C "vm-browser-$NAME-browser" -f "$BKEYF"
-  vmsh "$(cat "$BKEYF.pub")" <<'EOF'
-set -e
-printf '%s\n' "$1" > /home/browser/.ssh/authorized_keys
-chown browser: /home/browser/.ssh/authorized_keys; chmod 600 /home/browser/.ssh/authorized_keys
-restorecon -R /home/browser/.ssh 2>/dev/null || true
-EOF
-  : > "$DIR/browser-key-installed"
-}
-
-# ---------- disposable VMs (#9) ----------
-# A disposable VM keeps its installed system in base.qcow2, read-only, and runs each session on
-# disk.qcow2, an empty overlay on top of it. Its launchers make a new overlay before they start
-# the VM and again after it stops, so nothing a session changes survives the session: a
-# compromise included. Runs of this script (adding browsers, --update) are maintenance: they
-# boot from the base with no browser open, then shut the VM down and write their changes into
-# the base. While one runs, launchers refuse to start. While the changes are being written into
-# the base, $DIR/committing exists: an interrupted write leaves the base incomplete, and only
-# base and overlay together are whole, so nothing replaces the overlay until a run has finished
-# the write.
-is_disposable() { [ -f "$DIR/base.qcow2" ]; }
-# fresh_overlay: replaces disk.qcow2 by an empty overlay on the base. The VM must be shut off.
-# A saved memory state (virsh managedsave) is dropped too: it belongs to the old overlay.
-fresh_overlay() {
-  [ ! -e "$DIR/committing" ] || { echo "the overlay of $NAME holds changes not yet written into its base" >&2; return 1; }
-  virsh managedsave-remove "$NAME" >/dev/null 2>&1 || true
-  qemu-img create -q -f qcow2 -F qcow2 -b "$DIR/base.qcow2" "$DIR/disk.qcow2.new.$$" \
-    && mv -f "$DIR/disk.qcow2.new.$$" "$DIR/disk.qcow2"
-}
-# commit_overlay: writes the overlay's changes into the base. Run again after an interruption,
-# it writes them all again, which completes the base.
-commit_overlay() {
-  : > "$DIR/committing"
-  chmod 600 "$DIR/base.qcow2"
-  qemu-img commit -q -d "$DIR/disk.qcow2" || return 1
-  chmod 400 "$DIR/base.qcow2"
-  rm -f "$DIR/committing"
-}
-# run_dir: the launchers' folder for this VM (session files and the lock), as they compute it.
-run_dir() {
-  local base="${XDG_RUNTIME_DIR:-/tmp/vm-browser-$(id -u)}"
-  RUN="$base/vm-browser-$NAME"
-  [ -d "$base" ] || mkdir -m 700 "$base"; [ -d "$RUN" ] || mkdir -m 700 "$RUN"
-  [ -O "$base" ] && [ -O "$RUN" ] && [ ! -L "$base" ] && [ ! -L "$RUN" ] || die "$RUN is not ours"
-}
-# open_sessions: true if a launcher of this VM is open (files of dead ones don't count).
-open_sessions() {
-  local f; for f in "$RUN"/session.*; do [ -e "$f" ] && kill -0 "${f##*.}" 2>/dev/null && return 0; done
-  return 1
-}
-# begin_maintenance: for a VM that is, or is becoming, disposable. It must be shut off with no
-# browser open; launchers are held off until the run ends. Leaving disposable mode (--persistent)
-# makes the base the VM's disk again.
-MAINT=""
-begin_maintenance() {
-  [ "$WANT_DISPOSABLE" = 1 ] || is_disposable || return 0
-  run_dir
-  exec 8>"$RUN/lock"; flock -w 120 8 || die "could not lock $RUN/lock"
-  if open_sessions; then die "VM $NAME has a browser open. Close its browsers (the VM then shuts down) and run this again"; fi
-  [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ] \
-    || die "VM $NAME is running. Close its browsers, or run: virsh -c qemu:///session shutdown $NAME. Then run this again"
-  echo $$ > "$RUN/maintenance"
-  trap abort_maintenance EXIT
-  # The lock is held until the overlay is in place, so a launcher that is closing can't replace
-  # it under this run (launchers also leave the VM alone while the maintenance file is live).
-  if [ -e "$DIR/committing" ]; then
-    log "Finishing the interrupted save of VM $NAME's installed system"
-    commit_overlay || die "could not write the changes into $DIR/base.qcow2"
-  fi
-  if [ "$WANT_DISPOSABLE" = 0 ]; then
-    log "Making VM $NAME persistent: its disk is kept between sessions again"
-    rm -f "$DIR/disk.qcow2"; chmod 600 "$DIR/base.qcow2"; mv "$DIR/base.qcow2" "$DIR/disk.qcow2"
-    rm -f "$RUN/maintenance"; trap - EXIT; flock -u 8
-    return 0
-  fi
-  if is_disposable; then fresh_overlay || die "could not make an overlay on $DIR/base.qcow2"; fi
-  flock -u 8
-  MAINT=1
-}
-# new_maintenance: for a VM created disposable. The rest of the run is maintenance, as for an
-# existing one; the lock file is opened here, for end_maintenance to lock when it saves.
-new_maintenance() {
-  run_dir
-  exec 8>"$RUN/lock"
-  echo $$ > "$RUN/maintenance"
-  trap abort_maintenance EXIT
-  MAINT=1
-}
-# A run that fails discards what it changed in a disposable VM, unless it failed while writing
-# them into the base: then the overlay is kept for the next run to finish the write.
-abort_maintenance() {
-  if [ -e "$DIR/committing" ]; then
-    echo "The installed system of VM $NAME was not saved completely. Run vm-browser.sh --name $NAME --update to finish it; until then its launchers don't start." >&2
-  elif is_disposable; then
-    virsh destroy "$NAME" >/dev/null 2>&1; net_down; fresh_overlay
-  fi
-  rm -f "$RUN/maintenance"
-}
-# shut_down CONSEQUENCE: asks the VM to shut down and waits for SHUTDOWN_WAIT seconds. A guest
-# that ignores the request ends the run, and CONSEQUENCE says what that leaves as it was.
-shut_down() {
-  local t=0
-  virsh shutdown "$NAME" >/dev/null
-  until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
-    sleep 2; t=$((t+2)); [ "$t" -lt "$SHUTDOWN_WAIT" ] || die "VM $NAME did not shut down; $1"
-  done
-}
-# end_maintenance: waits for a running automatic update (so it isn't cut off), shuts the VM down
-# and writes this run's changes into the base; a VM becoming disposable gets its disk as base.
-end_maintenance() {
-  [ -n "$MAINT" ] || return 0
-  log "Shutting VM $NAME down and saving this run's changes as its installed system"
-  wait_updates
-  shut_down "this run's changes are discarded"
-  net_down
-  # A launcher written by an older version doesn't wait for this run: a browser it opened ran
-  # in this VM, and its session must not become the installed system.
-  flock -w 120 8 || die "could not lock $RUN/lock"
-  if open_sessions; then die "a browser of VM $NAME was opened during this run (an older launcher?); this run's changes are discarded"; fi
-  if is_disposable; then
-    commit_overlay || die "could not write the changes into $DIR/base.qcow2"
-  else
-    mv "$DIR/disk.qcow2" "$DIR/base.qcow2"; chmod 400 "$DIR/base.qcow2"
-  fi
-  fresh_overlay || die "could not make an overlay on $DIR/base.qcow2"
-  flock -u 8
-  rm -f "$RUN/maintenance"; trap - EXIT
-}
-# wait_updates: waits for an automatic update that is running in the VM, up to an hour, so that a
-# shutdown doesn't cut it off.
-wait_updates() {
-  local i
-  for i in $(seq 1 360); do
-    vm 'systemctl is-active dnf5-automatic.service dnf-automatic.service | grep -qxE "activating|active|deactivating|reloading"' 2>/dev/null || return 0
-    [ $((i % 6)) -ne 1 ] || echo "   the VM is installing its automatic updates; waiting for them"
-    sleep "${VMB_UPDATE_POLL:-10}"
-  done
-}
-# end_run: the end of a run on a persistent VM (#45). With no browser open, nothing would ever shut
-# the VM down: it would stay online, and hold the camera and the microphone it has. So it is shut
-# down here as a launcher does after the last browser closes: under the launchers' lock, after a
-# running update, and switched off if it ignores the request for 2 minutes. A VM with a browser
-# open is left alone, and VMB_KEEP_RUNNING=1 keeps the VM up, as it does for launchers.
-# end_run sets VM_STATE, for the last line of the run: "shut off", "open" or "kept".
-end_run() {
-  VM_STATE="shut off"
-  if [ -n "$MAINT" ]; then end_maintenance; return 0; fi
-  if [ -n "${VMB_KEEP_RUNNING:-}" ]; then VM_STATE=kept; return 0; fi
-  run_dir
-  if open_sessions; then VM_STATE=open; return 0; fi
-  log "Shutting VM $NAME down: no browser of it is open"
-  wait_updates
-  exec 8>"$RUN/lock"; flock -w 120 8 || die "could not lock $RUN/lock"
-  if open_sessions; then VM_STATE=open; flock -u 8; return 0; fi
-  virsh shutdown "$NAME" >/dev/null 2>&1 || true
-  flock -u 8   # a launcher opened from here on waits for the shutdown and starts the VM again
-  for _ in $(seq 1 "${VMB_SHUTDOWN_WAIT:-120}"); do
-    [ "$(virsh domstate "$NAME" 2>/dev/null)" != "shut off" ] || break
-    sleep 1
-  done
-  flock -w 120 8 || die "could not lock $RUN/lock"
-  if open_sessions; then VM_STATE=open
-  else
-    if [ "$(virsh domstate "$NAME" 2>/dev/null)" != "shut off" ]; then
-      echo "WARNING: VM $NAME did not shut down; switching it off" >&2; virsh destroy "$NAME" >/dev/null 2>&1 || true
-    fi
-    net_down
-  fi
-  flock -u 8
-}
-# vm_state_text: VM_STATE in words, with what a running VM holds.
-vm_state_text() {
-  local held=""
-  [ "$(camera_id)" = off ] || held=", holding the camera"
-  [ "$(audio_mode)" != duplex ] || held+=", able to record the microphone"
-  case "$VM_STATE" in
-    "shut off") echo "It is shut off; opening a browser starts it";;
-    open) echo "It is running$held, because a browser is open; it shuts down when the last one closes";;
-    kept) echo "It is still running$held (VMB_KEEP_RUNNING). To stop it: virsh -c qemu:///session shutdown $NAME";;
-    *) ;;
-  esac
-}
-# setup_updates: automatic updates never reboot the VM themselves (#46). dnf-automatic's reboot is
-# "shutdown -r +5" with a warning nobody sees: for five minutes no browser could be started, then
-# the open ones were killed. And its timer, due while the desktop slept, fires the moment the
-# desktop wakes. A VM is shut down when its last browser closes, so an update that needs a
-# restart takes effect at the next start; a VM that is kept running (VMB_KEEP_RUNNING) is
-# restarted by the launcher then, if it needs it. Every run sets this, so a VM made by an older
-# version gets it from its next vm-browser.sh run.
-# The guest also keeps its journal across restarts, at most 100 MB, so a failure can be read
-# after the restart that followed it.
-setup_updates() {
-  vmsh <<'EOF'
-sed -i "s/^reboot = .*/reboot = never/" /etc/dnf/automatic.conf
-if [ ! -f /etc/systemd/journald.conf.d/vm-browser.conf ]; then
-  mkdir -p /etc/systemd/journald.conf.d
-  printf '[Journal]\nStorage=persistent\nSystemMaxUse=100M\n' > /etc/systemd/journald.conf.d/vm-browser.conf
-  systemctl restart systemd-journald && journalctl --flush || true
-fi
-EOF
-  if [ "$UPDATE" = 1 ]; then slow_step "Installing updates in the VM"; vmsh <<< 'dnf -y -q upgrade'; fi
-}
-
-# setup_clock: a VM that was paused (the desktop slept, or libvirt saved the VM's memory at
-# shutdown and restored it at the next start) wakes up with the clock where it stopped, hours
-# or days back, and sign-ins and TLS fail. chrony alone does not repair that: by default it
-# steps the clock only in its first three updates after it starts. So chrony reads the desktop's
-# clock through KVM's clock device (ptp_kvm) every second, with no network involved, and may
-# step the guest's clock at any time. Even so, a running chronyd distrusts a source that jumps
-# and stays wrong for minutes (measured: chrony 4.9), while a restarted one steps within
-# seconds. A small service in the guest therefore watches chrony's reading of the desktop's
-# clock and restarts chronyd when the two differ by more than a second. The launcher waits for
-# the result before it starts the browser.
-setup_clock() {
-  guest_has 'rpm -q chrony' || slow_step "Clock: installing chrony in the VM"
-  vmsh <<'EOF'
-set -e
-rpm -q chrony >/dev/null 2>&1 || dnf -y -q install chrony
-c=/etc/chrony.conf
-echo ptp_kvm > /etc/modules-load.d/vm-browser-clock.conf
-modprobe ptp_kvm 2>/dev/null || true   # not on every desktop: chrony then keeps its network sources
-if ! grep -q '^# vm-browser clock$' "$c"; then
-  sed -i 's/^makestep /#&/' "$c"
-  printf '%s\n' '# vm-browser clock' 'makestep 1 -1' 'refclock PHC /dev/ptp_kvm poll 0 dpoll -1 offset 0' >> "$c"
-  systemctl enable chronyd >/dev/null 2>&1
-  systemctl restart chronyd
-fi
-cat > /usr/local/sbin/vm-browser-clock <<'WATCH'
-#!/bin/bash
-# vm-browser: restarts chronyd when this VM's clock differs from the desktop's by more than a
-# second (the VM was paused or restored). PHC0 is chrony's name for the desktop's clock device.
-while sleep 2; do
-  o=$(chronyc -c sources 2>/dev/null | awk -F, '$3 == "PHC0" { print $8; exit }')
-  [[ $o =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || continue
-  if awk -v o="$o" 'BEGIN { exit !(o > 1 || o < -1) }'; then
-    logger -t vm-browser-clock "clock differs from the desktop's by $o s: restarting chronyd"
-    systemctl restart chronyd; sleep 10
-  fi
-done
-WATCH
-chmod 755 /usr/local/sbin/vm-browser-clock
-restorecon /usr/local/sbin/vm-browser-clock 2>/dev/null || true
-cat > /etc/systemd/system/vm-browser-clock.service <<'UNIT'
-[Unit]
-Description=vm-browser: keep the clock in step with the desktop after a pause
-After=chronyd.service
-[Service]
-ExecStart=/usr/local/sbin/vm-browser-clock
-Restart=always
-RestartSec=5
-[Install]
-WantedBy=multi-user.target
-UNIT
-systemctl daemon-reload
-systemctl enable vm-browser-clock.service >/dev/null 2>&1
-systemctl restart vm-browser-clock.service
-EOF
-}
 
 # ---------- network guard ----------
 # passt hands the guest's traffic for the gateway address to the desktop's 127.0.0.1, and its
@@ -1073,6 +780,143 @@ EOF
   redefine_net "$want" "$mac"
 }
 
+# ---------- guest setup ----------
+# What every run makes sure of in the VM, new or old: packages, the browser account's key, updates, the clock.
+
+# VMs set up before base_setup installed these packages get them on their next run.
+# systemd-pam: see base_setup. libglvnd-gles: without it the browser's file chooser (GTK 4, no
+# portal in the VM) aborts the whole browser when it opens, because GTK needs libGLESv2.
+GUEST_PKGS="systemd-pam libglvnd-gles"
+ensure_guest_packages() {
+  guest_has "rpm -q $GUEST_PKGS" && return 0
+  slow_step "Installing missing packages in the VM"
+  vmsh <<< "dnf -y -q install $GUEST_PKGS"
+}
+
+base_setup() {
+  log "Preparing the VM (updates, display support, automatic updates)"
+  if [ "$OS" = rhel ]; then
+    [ -n "$RHSM" ] || die "RHEL needs --rhsm FILE for registration and updates"
+    { printf 'o=%q\nk=%q\n' "$(sed -n 's/^org=//p' "$RHSM")" "$(sed -n 's/^key=//p' "$RHSM")"
+      # shellcheck disable=SC2016  # expanded by the guest's shell, from the o= and k= lines above
+      echo 'subscription-manager status >/dev/null 2>&1 || subscription-manager register --org "$o" --activationkey "$k" >/dev/null'
+      # A boot ISO install had the key in its kickstart: Anaconda keeps copies of that and logs.
+      # shellcheck disable=SC2016  # expanded by the guest's shell
+      echo 'grep -rlsF -- "$k" /root /var/log/anaconda /var/log/anaconda.* 2>/dev/null | xargs -r shred -u'; } | vmsh
+  fi
+  local auto_pkg=dnf5-plugin-automatic auto_timer=dnf5-automatic.timer
+  [ "$OS" = rhel ] && auto_pkg=dnf-automatic auto_timer=dnf-automatic.timer
+  vmsh "$auto_pkg" "$auto_timer" "$(cat "$BKEYF.pub")" <<'EOF'
+set -e
+grep -q '^install_weak_deps' /etc/dnf/dnf.conf || echo 'install_weak_deps=False' >> /etc/dnf/dnf.conf
+dnf -y -q upgrade
+# systemd-pam: SSH logins get a runtime directory (XDG_RUNTIME_DIR), which waypipe's server needs
+# when an older waypipe on the desktop (RHEL's 0.8) starts it. Fedora leaves it out of minimal installs.
+# libglvnd-gles: the browser's file chooser needs libGLESv2 (see ensure_guest_packages).
+dnf -y -q install waypipe systemd-pam google-noto-sans-fonts libglvnd-gles mesa-libEGL mesa-dri-drivers glibc-langpack-en "$1"
+printf '[commands]\nupgrade_type = default\ndownload_updates = yes\napply_updates = yes\nreboot = when-needed\n' > /etc/dnf/automatic.conf
+systemctl enable "$2" >/dev/null
+id browser >/dev/null 2>&1 || useradd -c 'Browser (no admin rights)' browser
+install -d -m 700 -o browser -g browser /home/browser/.ssh
+echo "$3" > /home/browser/.ssh/authorized_keys
+chown browser: /home/browser/.ssh/authorized_keys; chmod 600 /home/browser/.ssh/authorized_keys
+restorecon -R /home/browser 2>/dev/null || true
+touch /var/lib/vm-browser-base
+EOF
+  reboot_vm
+}
+
+# VMs made by older versions let the launchers in with the admin key: give the browser account
+# its own key, and rewrite their launchers below as browsers are (re)installed.
+ensure_browser_key() {
+  [ -f "$BKEYF" ] && [ -f "$DIR/browser-key-installed" ] && return 0
+  [ -f "$BKEYF" ] || ssh-keygen -q -t ed25519 -N '' -C "vm-browser-$NAME-browser" -f "$BKEYF"
+  vmsh "$(cat "$BKEYF.pub")" <<'EOF'
+set -e
+printf '%s\n' "$1" > /home/browser/.ssh/authorized_keys
+chown browser: /home/browser/.ssh/authorized_keys; chmod 600 /home/browser/.ssh/authorized_keys
+restorecon -R /home/browser/.ssh 2>/dev/null || true
+EOF
+  : > "$DIR/browser-key-installed"
+}
+
+# setup_updates: automatic updates never reboot the VM themselves (#46). dnf-automatic's reboot is
+# "shutdown -r +5" with a warning nobody sees: for five minutes no browser could be started, then
+# the open ones were killed. And its timer, due while the desktop slept, fires the moment the
+# desktop wakes. A VM is shut down when its last browser closes, so an update that needs a
+# restart takes effect at the next start; a VM that is kept running (VMB_KEEP_RUNNING) is
+# restarted by the launcher then, if it needs it. Every run sets this, so a VM made by an older
+# version gets it from its next vm-browser.sh run.
+# The guest also keeps its journal across restarts, at most 100 MB, so a failure can be read
+# after the restart that followed it.
+setup_updates() {
+  vmsh <<'EOF'
+sed -i "s/^reboot = .*/reboot = never/" /etc/dnf/automatic.conf
+if [ ! -f /etc/systemd/journald.conf.d/vm-browser.conf ]; then
+  mkdir -p /etc/systemd/journald.conf.d
+  printf '[Journal]\nStorage=persistent\nSystemMaxUse=100M\n' > /etc/systemd/journald.conf.d/vm-browser.conf
+  systemctl restart systemd-journald && journalctl --flush || true
+fi
+EOF
+  if [ "$UPDATE" = 1 ]; then slow_step "Installing updates in the VM"; vmsh <<< 'dnf -y -q upgrade'; fi
+}
+
+# setup_clock: a VM that was paused (the desktop slept, or libvirt saved the VM's memory at
+# shutdown and restored it at the next start) wakes up with the clock where it stopped, hours
+# or days back, and sign-ins and TLS fail. chrony alone does not repair that: by default it
+# steps the clock only in its first three updates after it starts. So chrony reads the desktop's
+# clock through KVM's clock device (ptp_kvm) every second, with no network involved, and may
+# step the guest's clock at any time. Even so, a running chronyd distrusts a source that jumps
+# and stays wrong for minutes (measured: chrony 4.9), while a restarted one steps within
+# seconds. A small service in the guest therefore watches chrony's reading of the desktop's
+# clock and restarts chronyd when the two differ by more than a second. The launcher waits for
+# the result before it starts the browser.
+setup_clock() {
+  guest_has 'rpm -q chrony' || slow_step "Clock: installing chrony in the VM"
+  vmsh <<'EOF'
+set -e
+rpm -q chrony >/dev/null 2>&1 || dnf -y -q install chrony
+c=/etc/chrony.conf
+echo ptp_kvm > /etc/modules-load.d/vm-browser-clock.conf
+modprobe ptp_kvm 2>/dev/null || true   # not on every desktop: chrony then keeps its network sources
+if ! grep -q '^# vm-browser clock$' "$c"; then
+  sed -i 's/^makestep /#&/' "$c"
+  printf '%s\n' '# vm-browser clock' 'makestep 1 -1' 'refclock PHC /dev/ptp_kvm poll 0 dpoll -1 offset 0' >> "$c"
+  systemctl enable chronyd >/dev/null 2>&1
+  systemctl restart chronyd
+fi
+cat > /usr/local/sbin/vm-browser-clock <<'WATCH'
+#!/bin/bash
+# vm-browser: restarts chronyd when this VM's clock differs from the desktop's by more than a
+# second (the VM was paused or restored). PHC0 is chrony's name for the desktop's clock device.
+while sleep 2; do
+  o=$(chronyc -c sources 2>/dev/null | awk -F, '$3 == "PHC0" { print $8; exit }')
+  [[ $o =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || continue
+  if awk -v o="$o" 'BEGIN { exit !(o > 1 || o < -1) }'; then
+    logger -t vm-browser-clock "clock differs from the desktop's by $o s: restarting chronyd"
+    systemctl restart chronyd; sleep 10
+  fi
+done
+WATCH
+chmod 755 /usr/local/sbin/vm-browser-clock
+restorecon /usr/local/sbin/vm-browser-clock 2>/dev/null || true
+cat > /etc/systemd/system/vm-browser-clock.service <<'UNIT'
+[Unit]
+Description=vm-browser: keep the clock in step with the desktop after a pause
+After=chronyd.service
+[Service]
+ExecStart=/usr/local/sbin/vm-browser-clock
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable vm-browser-clock.service >/dev/null 2>&1
+systemctl restart vm-browser-clock.service
+EOF
+}
+
 # ---------- sound (--audio) ----------
 # The VM gets a sound card of its own, and qemu, which runs as this user, plays and records
 # through this desktop's PipeWire like any other program. The desktop decides where the sound
@@ -1399,7 +1243,6 @@ warn_mixing() {
   return 0
 }
 
-
 prisma_prereqs() {
   vmsh <<'EOF'
 set -e
@@ -1464,6 +1307,85 @@ dnf -y -q install "$1/browser.rpm"; rm -rf "$1"
 systemctl list-unit-files pab-protection.service >/dev/null 2>&1 && systemctl restart pab-protection || true
 EOF
   make_launcher "$pkg"; PKG=$pkg
+}
+
+# ---------- disposable VMs (#9) ----------
+# A disposable VM keeps its installed system in base.qcow2, read-only, and runs each session on
+# disk.qcow2, an empty overlay on top of it. Its launchers make a new overlay before they start
+# the VM and again after it stops, so nothing a session changes survives the session: a
+# compromise included. Runs of this script (adding browsers, --update) are maintenance: they
+# boot from the base with no browser open, then shut the VM down and write their changes into
+# the base. While one runs, launchers refuse to start. While the changes are being written into
+# the base, $DIR/committing exists: an interrupted write leaves the base incomplete, and only
+# base and overlay together are whole, so nothing replaces the overlay until a run has finished
+# the write.
+is_disposable() { [ -f "$DIR/base.qcow2" ]; }
+# fresh_overlay: replaces disk.qcow2 by an empty overlay on the base. The VM must be shut off.
+# A saved memory state (virsh managedsave) is dropped too: it belongs to the old overlay.
+fresh_overlay() {
+  [ ! -e "$DIR/committing" ] || { echo "the overlay of $NAME holds changes not yet written into its base" >&2; return 1; }
+  virsh managedsave-remove "$NAME" >/dev/null 2>&1 || true
+  qemu-img create -q -f qcow2 -F qcow2 -b "$DIR/base.qcow2" "$DIR/disk.qcow2.new.$$" \
+    && mv -f "$DIR/disk.qcow2.new.$$" "$DIR/disk.qcow2"
+}
+# commit_overlay: writes the overlay's changes into the base. Run again after an interruption,
+# it writes them all again, which completes the base.
+commit_overlay() {
+  : > "$DIR/committing"
+  chmod 600 "$DIR/base.qcow2"
+  qemu-img commit -q -d "$DIR/disk.qcow2" || return 1
+  chmod 400 "$DIR/base.qcow2"
+  rm -f "$DIR/committing"
+}
+# run_dir: the launchers' folder for this VM (session files and the lock), as they compute it.
+run_dir() {
+  local base="${XDG_RUNTIME_DIR:-/tmp/vm-browser-$(id -u)}"
+  RUN="$base/vm-browser-$NAME"
+  [ -d "$base" ] || mkdir -m 700 "$base"; [ -d "$RUN" ] || mkdir -m 700 "$RUN"
+  [ -O "$base" ] && [ -O "$RUN" ] && [ ! -L "$base" ] && [ ! -L "$RUN" ] || die "$RUN is not ours"
+}
+# open_sessions: true if a launcher of this VM is open (files of dead ones don't count).
+open_sessions() {
+  local f; for f in "$RUN"/session.*; do [ -e "$f" ] && kill -0 "${f##*.}" 2>/dev/null && return 0; done
+  return 1
+}
+# begin_maintenance: for a VM that is, or is becoming, disposable. It must be shut off with no
+# browser open; launchers are held off until the run ends. Leaving disposable mode (--persistent)
+# makes the base the VM's disk again.
+MAINT=""
+begin_maintenance() {
+  [ "$WANT_DISPOSABLE" = 1 ] || is_disposable || return 0
+  run_dir
+  exec 8>"$RUN/lock"; flock -w 120 8 || die "could not lock $RUN/lock"
+  if open_sessions; then die "VM $NAME has a browser open. Close its browsers (the VM then shuts down) and run this again"; fi
+  [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ] \
+    || die "VM $NAME is running. Close its browsers, or run: virsh -c qemu:///session shutdown $NAME. Then run this again"
+  echo $$ > "$RUN/maintenance"
+  trap abort_maintenance EXIT
+  # The lock is held until the overlay is in place, so a launcher that is closing can't replace
+  # it under this run (launchers also leave the VM alone while the maintenance file is live).
+  if [ -e "$DIR/committing" ]; then
+    log "Finishing the interrupted save of VM $NAME's installed system"
+    commit_overlay || die "could not write the changes into $DIR/base.qcow2"
+  fi
+  if [ "$WANT_DISPOSABLE" = 0 ]; then
+    log "Making VM $NAME persistent: its disk is kept between sessions again"
+    rm -f "$DIR/disk.qcow2"; chmod 600 "$DIR/base.qcow2"; mv "$DIR/base.qcow2" "$DIR/disk.qcow2"
+    rm -f "$RUN/maintenance"; trap - EXIT; flock -u 8
+    return 0
+  fi
+  if is_disposable; then fresh_overlay || die "could not make an overlay on $DIR/base.qcow2"; fi
+  flock -u 8
+  MAINT=1
+}
+# new_maintenance: for a VM created disposable. The rest of the run is maintenance, as for an
+# existing one; the lock file is opened here, for end_maintenance to lock when it saves.
+new_maintenance() {
+  run_dir
+  exec 8>"$RUN/lock"
+  echo $$ > "$RUN/maintenance"
+  trap abort_maintenance EXIT
+  MAINT=1
 }
 
 # ---------- launchers ----------
@@ -2054,7 +1976,112 @@ load_lan() {
   [[ $LAN =~ ^[01]$ ]] || LAN=0
 }
 
+# ---------- the end of a run ----------
+# Shutting the VM down, saving a maintenance run's changes, and saying what state the VM is left in.
+
+# shut_down CONSEQUENCE: asks the VM to shut down and waits for SHUTDOWN_WAIT seconds. A guest
+# that ignores the request ends the run, and CONSEQUENCE says what that leaves as it was.
+shut_down() {
+  local t=0
+  virsh shutdown "$NAME" >/dev/null
+  until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
+    sleep 2; t=$((t+2)); [ "$t" -lt "$SHUTDOWN_WAIT" ] || die "VM $NAME did not shut down; $1"
+  done
+}
+
+# A run that fails discards what it changed in a disposable VM, unless it failed while writing
+# them into the base: then the overlay is kept for the next run to finish the write.
+abort_maintenance() {
+  if [ -e "$DIR/committing" ]; then
+    echo "The installed system of VM $NAME was not saved completely. Run vm-browser.sh --name $NAME --update to finish it; until then its launchers don't start." >&2
+  elif is_disposable; then
+    virsh destroy "$NAME" >/dev/null 2>&1; net_down; fresh_overlay
+  fi
+  rm -f "$RUN/maintenance"
+}
+
+# end_maintenance: waits for a running automatic update (so it isn't cut off), shuts the VM down
+# and writes this run's changes into the base; a VM becoming disposable gets its disk as base.
+end_maintenance() {
+  [ -n "$MAINT" ] || return 0
+  log "Shutting VM $NAME down and saving this run's changes as its installed system"
+  wait_updates
+  shut_down "this run's changes are discarded"
+  net_down
+  # A launcher written by an older version doesn't wait for this run: a browser it opened ran
+  # in this VM, and its session must not become the installed system.
+  flock -w 120 8 || die "could not lock $RUN/lock"
+  if open_sessions; then die "a browser of VM $NAME was opened during this run (an older launcher?); this run's changes are discarded"; fi
+  if is_disposable; then
+    commit_overlay || die "could not write the changes into $DIR/base.qcow2"
+  else
+    mv "$DIR/disk.qcow2" "$DIR/base.qcow2"; chmod 400 "$DIR/base.qcow2"
+  fi
+  fresh_overlay || die "could not make an overlay on $DIR/base.qcow2"
+  flock -u 8
+  rm -f "$RUN/maintenance"; trap - EXIT
+}
+
+# wait_updates: waits for an automatic update that is running in the VM, up to an hour, so that a
+# shutdown doesn't cut it off.
+wait_updates() {
+  local i
+  for i in $(seq 1 360); do
+    vm 'systemctl is-active dnf5-automatic.service dnf-automatic.service | grep -qxE "activating|active|deactivating|reloading"' 2>/dev/null || return 0
+    [ $((i % 6)) -ne 1 ] || echo "   the VM is installing its automatic updates; waiting for them"
+    sleep "${VMB_UPDATE_POLL:-10}"
+  done
+}
+
+# end_run: the end of a run on a persistent VM (#45). With no browser open, nothing would ever shut
+# the VM down: it would stay online, and hold the camera and the microphone it has. So it is shut
+# down here as a launcher does after the last browser closes: under the launchers' lock, after a
+# running update, and switched off if it ignores the request for 2 minutes. A VM with a browser
+# open is left alone, and VMB_KEEP_RUNNING=1 keeps the VM up, as it does for launchers.
+# end_run sets VM_STATE, for the last line of the run: "shut off", "open" or "kept".
+end_run() {
+  VM_STATE="shut off"
+  if [ -n "$MAINT" ]; then end_maintenance; return 0; fi
+  if [ -n "${VMB_KEEP_RUNNING:-}" ]; then VM_STATE=kept; return 0; fi
+  run_dir
+  if open_sessions; then VM_STATE=open; return 0; fi
+  log "Shutting VM $NAME down: no browser of it is open"
+  wait_updates
+  exec 8>"$RUN/lock"; flock -w 120 8 || die "could not lock $RUN/lock"
+  if open_sessions; then VM_STATE=open; flock -u 8; return 0; fi
+  virsh shutdown "$NAME" >/dev/null 2>&1 || true
+  flock -u 8   # a launcher opened from here on waits for the shutdown and starts the VM again
+  for _ in $(seq 1 "${VMB_SHUTDOWN_WAIT:-120}"); do
+    [ "$(virsh domstate "$NAME" 2>/dev/null)" != "shut off" ] || break
+    sleep 1
+  done
+  flock -w 120 8 || die "could not lock $RUN/lock"
+  if open_sessions; then VM_STATE=open
+  else
+    if [ "$(virsh domstate "$NAME" 2>/dev/null)" != "shut off" ]; then
+      echo "WARNING: VM $NAME did not shut down; switching it off" >&2; virsh destroy "$NAME" >/dev/null 2>&1 || true
+    fi
+    net_down
+  fi
+  flock -u 8
+}
+
+# vm_state_text: VM_STATE in words, with what a running VM holds.
+vm_state_text() {
+  local held=""
+  [ "$(camera_id)" = off ] || held=", holding the camera"
+  [ "$(audio_mode)" != duplex ] || held+=", able to record the microphone"
+  case "$VM_STATE" in
+    "shut off") echo "It is shut off; opening a browser starts it";;
+    open) echo "It is running$held, because a browser is open; it shuts down when the last one closes";;
+    kept) echo "It is still running$held (VMB_KEEP_RUNNING). To stop it: virsh -c qemu:///session shutdown $NAME";;
+    *) ;;
+  esac
+}
+
 # ---------- main ----------
+# main: the run, in the order of this file: options, host checks, the VM (new, or an existing
+# one with this run's settings), guest setup, browsers and launchers, the end of the run.
 main() {
   parse_args "$@"
   setup
@@ -2071,6 +2098,16 @@ main() {
     save_sites
   fi
   [ "$CAMERA" != auto ] || pick_camera
+  prepare_vm
+  if [ "$(virsh domstate "$NAME")" != running ]; then net_up; virsh start "$NAME" >/dev/null; fi
+  load_port; wait_vm
+  setup_guest
+  install_browsers
+  write_launchers
+  report_done
+}
+# prepare_vm: creates the VM if there is none; otherwise applies this run's settings to it.
+prepare_vm() {
   if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
     [ ${#BROWSERS[@]} -gt 0 ] || [ ${#RPMS[@]} -gt 0 ] || die "VM $NAME doesn't exist yet; name a browser or --rpm to create it"
     [ ! -f "$DIR/disk.qcow2" ] && [ ! -f "$DIR/base.qcow2" ] || die "$DIR has a disk but no VM; remove that folder first"
@@ -2088,8 +2125,9 @@ main() {
     switch_camera
     switch_memory
   fi
-  if [ "$(virsh domstate "$NAME")" != running ]; then net_up; virsh start "$NAME" >/dev/null; fi
-  load_port; wait_vm
+}
+# setup_guest: everything the running VM needs besides the browsers, each step only if it is due.
+setup_guest() {
   vm 'test -f /var/lib/vm-browser-base' 2>/dev/null || base_setup
   ensure_browser_key
   ensure_guest_packages
@@ -2103,21 +2141,31 @@ main() {
   setup_updates
   warn_mixing
   printf '%s\n' "$NOTIFY" > "$DIR/notify.mode"
-  local made=() have=() p
-  for b in "${BROWSERS[@]}"; do install_browser "$b"; made+=("$PKG"); done
-  for r in "${RPMS[@]}"; do install_rpm "$r"; made+=("$PKG"); done
-  # The other browsers' launchers are written again too, so they match this version and mode.
+}
+# install_browsers: the browsers and RPMs of this run; MADE lists their packages.
+install_browsers() {
+  local b r
+  MADE=()
+  for b in "${BROWSERS[@]}"; do install_browser "$b"; MADE+=("$PKG"); done
+  for r in "${RPMS[@]}"; do install_rpm "$r"; MADE+=("$PKG"); done
+}
+# write_launchers: the other browsers' launchers are written again too, so they match this
+# version and mode; then the launchers of the sites.
+write_launchers() {
+  local have=() p b url
   [ ! -f "$DIR/browsers" ] || mapfile -t have < "$DIR/browsers"
   for p in "${have[@]}"; do
-    [[ " ${made[*]} " == *" $p "* ]] || [ ! -e "$HOME/.local/bin/vmb-$NAME-$p" ] || ( make_launcher "$p" ) && continue
+    [[ " ${MADE[*]} " == *" $p "* ]] || [ ! -e "$HOME/.local/bin/vmb-$NAME-$p" ] || ( make_launcher "$p" ) && continue
     # An old launcher of a disposable VM would never replace its overlay.
     [ "$WANT_DISPOSABLE" = 1 ] && die "could not rewrite the launcher for $p; remove $HOME/.local/bin/vmb-$NAME-$p or the package from $DIR/browsers"
     echo "WARNING: could not rewrite the launcher for $p" >&2
   done
-  local url
   if [ -s "$DIR/sites" ]; then
     while IFS=$'\t' read -r -u 7 b url p; do ( make_site "$b" "$url" "$p" ) || echo "WARNING: could not write the launcher of site $b" >&2; done 7< "$DIR/sites"
   fi
+}
+# report_done: ends the run (a persistent VM is shut down unless a browser is open) and says what was made.
+report_done() {
   local used; used=$(vm 'df -h / | tail -1' | awk '{print $3" used of "$2}' | clean_text)
   end_run
   [ "$(audio_mode)" = off ] || echo "Sound: $(audio_mode) (through this desktop's PipeWire, as the stream 'vm-browser $NAME')"
