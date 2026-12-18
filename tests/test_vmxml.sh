@@ -51,6 +51,7 @@ vx_new() {
     audio) echo "$2" > "$DIR/audio";;
     camera) echo "$2" > "$DIR/camera";;
     isolated) ALLOW_TCP="" ALLOW_UDP=""; echo 2231 > "$DIR/port"; write_isolation 52:54:00:12:34:56;;
+    *) ;;
   esac
   domain_xml "" "" > "$T/vx/new.xml"; DIR=$save
 }

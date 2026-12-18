@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # vm-browser: run web browsers in a small, isolated Fedora or RHEL VM and show them on this desktop (Wayland, via waypipe).
 # Runs as your normal user (libvirt user session). See README.md.
-set -euo pipefail
+set -Eeuo pipefail
 
 usage() { cat <<'EOF'
 Usage: vm-browser.sh [options] [BROWSER...]
@@ -112,8 +112,18 @@ split_ports() {
   done
 }
 
-log() { printf '\n== %s\n' "$*"; }
+# Constants (seconds unless said otherwise). The VMB_* variables named in the code override some.
+SHUTDOWN_WAIT=300      # a VM asked to shut down is given this long before the script gives up
+STEP="starting"        # the last heading printed by log(), named when a command fails
+log() { STEP=$*; printf '\n== %s\n' "$*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
+# on_error LINE COMMAND: runs when a command fails and nothing handles it (set -e is about to end
+# the run), and says where, so a failure is never just a silent exit. Only the main shell reports:
+# a failure in a subshell that its caller handles is not an error of the run.
+on_error() {
+  [ "$BASHPID" = "$MAIN_PID" ] || return 0
+  echo "ERROR: stopped at line $1 while: $STEP. The command that failed: $2" >&2
+}
 
 # The stored definition of an existing VM, read with virsh and changed with virt-xml (from
 # virt-install). Neither goes through text: no sed or awk on the XML.
@@ -386,7 +396,7 @@ EOF
   domain_xml "<kernel>$DIR/vmlinuz</kernel><initrd>$DIR/initrd.img</initrd><cmdline>inst.stage2=hd:LABEL=$lesc inst.ks=hd:LABEL=OEMDRV:/ks.cfg inst.text console=ttyS0</cmdline>" "$cds" noaudio > "$DIR/install.xml"
   net_up
   virsh create "$DIR/install.xml" >/dev/null       # transient: gone after the installer powers off
-  local t=0; while virsh domstate "$NAME" >/dev/null 2>&1; do sleep 15; t=$((t+15)); [ $t -lt 3600 ] || die "installer did not finish within an hour (virsh console $NAME)"; done
+  local t=0; while virsh domstate "$NAME" >/dev/null 2>&1; do sleep 15; t=$((t+15)); [ "$t" -lt 3600 ] || die "installer did not finish within an hour (virsh console $NAME)"; done
   rm -f "$DIR/oemdrv.iso" "$DIR/vmlinuz" "$DIR/initrd.img" "$DIR/install.xml"; trap - EXIT
   domain_xml "" "" > "$DIR/domain.xml"
   net_up
@@ -568,17 +578,22 @@ abort_maintenance() {
   fi
   rm -f "$RUN/maintenance"
 }
+# shut_down CONSEQUENCE: asks the VM to shut down and waits for SHUTDOWN_WAIT seconds. A guest
+# that ignores the request ends the run, and CONSEQUENCE says what that leaves as it was.
+shut_down() {
+  local t=0
+  virsh shutdown "$NAME" >/dev/null
+  until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
+    sleep 2; t=$((t+2)); [ "$t" -lt "$SHUTDOWN_WAIT" ] || die "VM $NAME did not shut down; $1"
+  done
+}
 # end_maintenance: waits for a running automatic update (so it isn't cut off), shuts the VM down
 # and writes this run's changes into the base; a VM becoming disposable gets its disk as base.
 end_maintenance() {
   [ -n "$MAINT" ] || return 0
   log "Shutting VM $NAME down and saving this run's changes as its installed system"
   wait_updates
-  virsh shutdown "$NAME" >/dev/null
-  local t=0
-  until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
-    sleep 2; t=$((t+2)); [ $t -lt 300 ] || die "VM $NAME did not shut down; this run's changes are discarded"
-  done
+  shut_down "this run's changes are discarded"
   net_down
   # A launcher written by an older version doesn't wait for this run: a browser it opened ran
   # in this VM, and its session must not become the installed system.
@@ -644,6 +659,7 @@ vm_state_text() {
     "shut off") echo "It is shut off; opening a browser starts it";;
     open) echo "It is running$held, because a browser is open; it shuts down when the last one closes";;
     kept) echo "It is still running$held (VMB_KEEP_RUNNING). To stop it: virsh -c qemu:///session shutdown $NAME";;
+    *) ;;
   esac
 }
 # setup_updates: automatic updates never reboot the VM themselves (#46). dnf-automatic's reboot is
@@ -1018,13 +1034,13 @@ redefine_net() {
 # switch_isolation: applies --isolate, --no-isolate and --allow-port to an existing VM. The VM
 # is shut down for it, so no browser may be open.
 switch_isolation() {
-  local cur=0 want mac t=0
+  local cur=0 want mac
   if is_isolated; then cur=1; fi
   want=${ISOLATE:-$cur}
   [ "$want" = 1 ] || [ -z "$ALLOW_SET" ] || die "--allow-port works only with --network isolated"
   [ "$want" = 0 ] || [ "$LAN" = 0 ] || die "VM $NAME is isolated, so lan does not apply: name single LAN ports with --allow-port, or pass --network lan alone"
-  if [ "$want" = 1 ] && [ $cur = 1 ] && [ -z "$ALLOW_SET" ]; then ALLOW_TCP=$(conf_get ALLOW_TCP); ALLOW_UDP=$(conf_get ALLOW_UDP); fi
-  if [ $cur = "$want" ]; then
+  if [ "$want" = 1 ] && [ "$cur" = 1 ] && [ -z "$ALLOW_SET" ]; then ALLOW_TCP=$(conf_get ALLOW_TCP); ALLOW_UDP=$(conf_get ALLOW_UDP); fi
+  if [ "$cur" = "$want" ]; then
     [ "$want" = 1 ] || return 0
     if [ "$ALLOW_TCP" = "$(conf_get ALLOW_TCP)" ] && [ "$ALLOW_UDP" = "$(conf_get ALLOW_UDP)" ]; then
       write_isolation "$(conf_get MAC)"; return 0   # this version's helper
@@ -1033,7 +1049,7 @@ switch_isolation() {
   run_dir
   if open_sessions; then die "VM $NAME has a browser open. Close its browsers and run this again"; fi
   need_virt_xml
-  if [ $cur != "$want" ]; then
+  if [ "$cur" != "$want" ]; then
     log "$([ "$want" = 1 ] && echo "Isolating VM $NAME on this desktop" || echo "Giving VM $NAME the default network again")"
     # The network card moves to another slot and gets another name in the guest: its network
     # profiles must not be tied to the old name.
@@ -1047,10 +1063,7 @@ done
 EOF
   fi
   if [ "$(virsh domstate "$NAME")" != "shut off" ]; then
-    virsh shutdown "$NAME" >/dev/null
-    until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
-      sleep 2; t=$((t+2)); [ $t -lt 300 ] || die "VM $NAME did not shut down; its network is unchanged"
-    done
+    shut_down "its network is unchanged"
   fi
   net_down
   PORT=$(cat "$DIR/port")
@@ -1091,12 +1104,8 @@ audio_xml() {
 # stopped_definition WHAT: shuts the VM down for a change to its stored definition, and checks
 # that it is one this script made.
 stopped_definition() {
-  local t=0
   if [ "$(virsh domstate "$NAME")" != "shut off" ]; then
-    virsh shutdown "$NAME" >/dev/null
-    until [ "$(virsh domstate "$NAME" 2>/dev/null)" = "shut off" ]; do
-      sleep 2; t=$((t+2)); [ $t -lt 300 ] || die "VM $NAME did not shut down; its $1 is unchanged"
-    done
+    shut_down "its $1 is unchanged"
   fi
   net_down
   virsh managedsave-remove "$NAME" >/dev/null 2>&1 || true
@@ -1382,7 +1391,7 @@ warn_mixing() {
   [ ${#RPMS[@]} -eq 0 ] || have+=(rpm)
   local work=0 other=0
   for b in "${have[@]}"; do [ "$b" = prisma-access-browser-stable ] && work=1 || other=1; done
-  if [ $work = 1 ] && [ $other = 1 ]; then
+  if [ "$work" = 1 ] && [ "$other" = 1 ]; then
     echo "WARNING: VM $NAME will hold Prisma Access Browser together with other browsers. They share one" >&2
     echo "  account in the VM, so a compromised browser can read the others' cookies and sessions." >&2
     echo "  Use one VM per trust level, e.g. --name work prisma and --name personal firefox." >&2
@@ -1432,6 +1441,7 @@ dnf -y -q install prisma-access-browser-stable
 systemctl restart pab-protection
 EOF
       PKG=prisma-access-browser-stable;;
+    *) die "unknown browser: $b";;
   esac
   make_launcher "$PKG"
 }
@@ -1821,6 +1831,7 @@ chromium_based() {
       chromium) echo chromium; return 0;;
       brave|brave-browser) echo brave-browser; return 0;;
       prisma|prisma-access-browser-stable) echo prisma-access-browser-stable; return 0;;
+      *) ;;
     esac
   done
   return 1
@@ -2031,6 +2042,7 @@ notify_relay() {
           --method org.freedesktop.Notifications.CloseNotification "${map[$id]}" >/dev/null 2>&1 || true
         unset "map[$id]"
         ;;
+      *) ;;
     esac
   done
 }
@@ -2130,4 +2142,8 @@ how_to_open() {
 }
 
 # Run only when executed, not when sourced (tests/run.sh sources it to test single functions).
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  MAIN_PID=$BASHPID
+  trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+  main "$@"
+fi

@@ -195,8 +195,8 @@ launch() {
       tail -15 "$out" >&2; echo "--- processes:" >&2; ps -eo pid,ppid,stat,etime,args --forest >&2; done ) & dog=$!
   timeout -k 10 300 bash -x "$L" "$@" > "$out" 2>&1; rc=$?
   kill "$dog" 2>/dev/null || true
-  if [ $rc != 0 ]; then echo "--- launcher exit $rc; last of its trace:" >&2; tail -40 "$out" >&2; fi
-  grep -v '^+' "$out"; rm -f "$out"; return $rc
+  if [ "$rc" != 0 ]; then echo "--- launcher exit $rc; last of its trace:" >&2; tail -40 "$out" >&2; fi
+  grep -v '^+' "$out"; rm -f "$out"; return "$rc"
 }
 launch --version >/dev/null || fail "the launcher could not run firefox --version"
 for _ in $(seq 1 60); do [ "$(virsh domstate "$NAME")" = "shut off" ] && break; sleep 3; done
